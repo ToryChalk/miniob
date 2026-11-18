@@ -47,7 +47,8 @@ private:
   RC create_plan(UpdateStmt *update_stmt, unique_ptr<LogicalOperator> &logical_operator);
   RC create_plan(ExplainStmt *explain_stmt, unique_ptr<LogicalOperator> &logical_operator);
 
-  RC create_filter_expressions(FilterStmt *filter_stmt, vector<unique_ptr<Expression>> &predicates);
+  RC create_filter_expressions(
+      FilterStmt *filter_stmt, vector<unique_ptr<Expression>> &predicates, bool allow_join_mixed_types = false);
   RC create_group_by_plan(SelectStmt *select_stmt, unique_ptr<LogicalOperator> &logical_operator);
 
   int implicit_cast_cost(AttrType from, AttrType to);

@@ -360,10 +360,8 @@ RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr
   collect_join_table_names(*child_opers[1], right_tables);
 
   vector<pair<unique_ptr<Expression>, unique_ptr<Expression>>> join_keys;
-  bool hash_join_compatible = true;
   for (const auto &predicate : join_oper.get_join_predicates()) {
     if (predicate->type() != ExprType::COMPARISON) {
-      hash_join_compatible = false;
       continue;
     }
     auto *comparison = static_cast<ComparisonExpr *>(predicate.get());
@@ -372,7 +370,6 @@ RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr
     if (comparison->comp() != CompOp::EQUAL_TO || left->type() != ExprType::FIELD ||
         right->type() != ExprType::FIELD || left->value_type() != right->value_type() ||
         !supports_hash_equality(left->value_type())) {
-      hash_join_compatible = false;
       continue;
     }
 
@@ -383,14 +380,12 @@ RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr
     } else if (right_tables.count(left_field->table_name()) != 0 &&
                left_tables.count(right_field->table_name()) != 0) {
       join_keys.emplace_back(right->copy(), left->copy());
-    } else {
-      hash_join_compatible = false;
     }
   }
 
   auto predicates = std::move(join_oper.get_join_predicates());
   unique_ptr<PhysicalOperator> join_physical_oper;
-  if (session->hash_join_on() && hash_join_compatible && !join_keys.empty()) {
+  if (session->hash_join_on() && !join_keys.empty()) {
     join_physical_oper = make_unique<HashJoinPhysicalOperator>(std::move(join_keys), std::move(predicates));
   } else {
     join_physical_oper = make_unique<NestedLoopJoinPhysicalOperator>(std::move(predicates));

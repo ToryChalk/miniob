@@ -13,6 +13,43 @@ void append_binary(string &key, const T &value)
 {
   key.append(reinterpret_cast<const char *>(&value), sizeof(value));
 }
+
+RC evaluate_join_predicate(Expression &predicate, const Tuple &tuple, bool &result)
+{
+  if (predicate.type() == ExprType::COMPARISON) {
+    auto &comparison = static_cast<ComparisonExpr &>(predicate);
+    Expression *left = comparison.left().get();
+    Expression *right = comparison.right().get();
+    const bool char_left = left->value_type() == AttrType::CHARS;
+    const bool char_right = right->value_type() == AttrType::CHARS;
+    const bool numeric_left = left->value_type() == AttrType::INTS || left->value_type() == AttrType::FLOATS;
+    const bool numeric_right = right->value_type() == AttrType::INTS || right->value_type() == AttrType::FLOATS;
+    if ((char_left && numeric_right) || (char_right && numeric_left)) {
+      Value left_value;
+      Value right_value;
+      RC rc = left->get_value(tuple, left_value);
+      if (OB_FAIL(rc)) {
+        return rc;
+      }
+      rc = right->get_value(tuple, right_value);
+      if (OB_FAIL(rc)) {
+        return rc;
+      }
+      Value left_number;
+      Value right_number;
+      left_number.set_float(left_value.get_float());
+      right_number.set_float(right_value.get_float());
+      return comparison.compare_value(left_number, right_number, result);
+    }
+  }
+
+  Value value;
+  RC rc = predicate.get_value(tuple, value);
+  if (OB_SUCC(rc)) {
+    result = value.get_boolean();
+  }
+  return rc;
+}
 }  // namespace
 
 HashJoinPhysicalOperator::HashJoinPhysicalOperator(
@@ -117,12 +154,12 @@ RC HashJoinPhysicalOperator::matches(bool &result)
 {
   result = true;
   for (const auto &predicate : predicates_) {
-    Value value;
-    RC rc = predicate->get_value(joined_tuple_, value);
+    bool matched = false;
+    RC rc = evaluate_join_predicate(*predicate, joined_tuple_, matched);
     if (OB_FAIL(rc)) {
       return rc;
     }
-    if (!value.get_boolean()) {
+    if (!matched) {
       result = false;
       break;
     }

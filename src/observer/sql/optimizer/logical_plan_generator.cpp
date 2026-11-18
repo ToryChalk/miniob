@@ -138,7 +138,7 @@ RC LogicalPlanGenerator::create_plan(SelectStmt *select_stmt, unique_ptr<Logical
     }
   } else {
     vector<unique_ptr<Expression>> predicates;
-    rc = create_filter_expressions(select_stmt->join_filter_stmt(), predicates);
+    rc = create_filter_expressions(select_stmt->join_filter_stmt(), predicates, true);
     if (OB_SUCC(rc)) {
       rc = create_filter_expressions(select_stmt->filter_stmt(), predicates);
     }
@@ -237,7 +237,8 @@ RC LogicalPlanGenerator::create_plan(FilterStmt *filter_stmt, unique_ptr<Logical
   return RC::SUCCESS;
 }
 
-RC LogicalPlanGenerator::create_filter_expressions(FilterStmt *filter_stmt, vector<unique_ptr<Expression>> &predicates)
+RC LogicalPlanGenerator::create_filter_expressions(
+    FilterStmt *filter_stmt, vector<unique_ptr<Expression>> &predicates, bool allow_join_mixed_types)
 {
   RC rc = RC::SUCCESS;
   const vector<FilterUnit *>    &filter_units = filter_stmt->filter_units();
@@ -285,6 +286,12 @@ RC LogicalPlanGenerator::create_filter_expressions(FilterStmt *filter_stmt, vect
           right = std::move(cast_expr);
         }
 
+      } else if (allow_join_mixed_types &&
+                 ((left->value_type() == AttrType::CHARS &&
+                      (right->value_type() == AttrType::INTS || right->value_type() == AttrType::FLOATS)) ||
+                     (right->value_type() == AttrType::CHARS &&
+                         (left->value_type() == AttrType::INTS || left->value_type() == AttrType::FLOATS)))) {
+        // JOIN evaluates CHAR/numeric ON comparisons by their numeric values.
       } else {
         rc = RC::UNSUPPORTED;
         LOG_WARN("unsupported cast from %s to %s", attr_type_to_string(left->value_type()), attr_type_to_string(right->value_type()));
