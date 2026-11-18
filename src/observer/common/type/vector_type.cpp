@@ -12,6 +12,18 @@ miniob is licensed under Mulan PSL v2.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+
+namespace
+{
+float vector_element(const Value &value, int32_t index)
+{
+  // A VECTOR field may follow an odd-sized CHAR field in a packed row.
+  float element;
+  memcpy(&element, value.data() + VectorType::HEADER_SIZE + index * sizeof(float), sizeof(element));
+  return element;
+}
+}  // namespace
 
 RC VectorType::string_to_vector(const string &text, Value &result)
 {
@@ -29,10 +41,6 @@ RC VectorType::string_to_vector(const string &text, Value &result)
   while (true) {
     while (isspace(static_cast<unsigned char>(*cursor))) {
       ++cursor;
-    }
-    if (*cursor == ']') {
-      ++cursor;
-      break;
     }
     if (*cursor == '\0' || values.size() >= MAX_DIMENSION) {
       return RC::INVALID_ARGUMENT;
@@ -64,7 +72,7 @@ RC VectorType::string_to_vector(const string &text, Value &result)
   while (isspace(static_cast<unsigned char>(*cursor))) {
     ++cursor;
   }
-  if (*cursor != '\0' || values.empty()) {
+  if (*cursor != '\0') {
     return RC::INVALID_ARGUMENT;
   }
 
@@ -79,7 +87,6 @@ RC VectorType::vector_to_string(const Value &value, string &result)
   }
 
   const int32_t dimension = value.vector_size();
-  const float *values = value.get_vector();
   result.clear();
   // Each formatted float is at most 16 bytes, including punctuation allowance.
   result.reserve(static_cast<size_t>(dimension) * 16 + 2);
@@ -89,7 +96,7 @@ RC VectorType::vector_to_string(const Value &value, string &result)
     if (i != 0) {
       result.push_back(',');
     }
-    snprintf(buffer, sizeof(buffer), "%.5e", values[i]);
+    snprintf(buffer, sizeof(buffer), "%.5e", vector_element(value, i));
     result += buffer;
   }
   result.push_back(']');
@@ -106,15 +113,13 @@ RC VectorType::distance(const Value &left, const Value &right, VectorDistanceMet
     return RC::INVALID_ARGUMENT;
   }
 
-  const float *left_values = left.get_vector();
-  const float *right_values = right.get_vector();
   double dot = 0;
   double squared_distance = 0;
   double left_norm = 0;
   double right_norm = 0;
   for (int32_t i = 0; i < dimension; ++i) {
-    const double l = left_values[i];
-    const double r = right_values[i];
+    const double l = vector_element(left, i);
+    const double r = vector_element(right, i);
     const double delta = l - r;
     dot += l * r;
     if (metric == VectorDistanceMetric::EUCLIDEAN) {
@@ -169,7 +174,9 @@ int VectorType::compare(const Value &left, const Value &right) const
     return left_size < right_size ? -1 : 1;
   }
   for (int32_t i = 0; i < left_size; ++i) {
-    const int result = common::compare_float((void *)&left.get_vector()[i], (void *)&right.get_vector()[i]);
+    float left_element = vector_element(left, i);
+    float right_element = vector_element(right, i);
+    const int result = common::compare_float(&left_element, &right_element);
     if (result != 0) {
       return result;
     }

@@ -330,6 +330,12 @@ RC PhysicalPlanGenerator::create_plan(ExplainLogicalOperator &explain_oper, uniq
 
 namespace
 {
+bool supports_hash_equality(AttrType type)
+{
+  // FLOAT and VECTOR use an epsilon-based comparison, which cannot use an exact hash key.
+  return type == AttrType::INTS || type == AttrType::DATES || type == AttrType::CHARS;
+}
+
 void collect_join_table_names(LogicalOperator &oper, unordered_set<string> &table_names)
 {
   if (oper.type() == LogicalOperatorType::TABLE_GET) {
@@ -364,7 +370,8 @@ RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr
     const Expression *left = comparison->left().get();
     const Expression *right = comparison->right().get();
     if (comparison->comp() != CompOp::EQUAL_TO || left->type() != ExprType::FIELD ||
-        right->type() != ExprType::FIELD) {
+        right->type() != ExprType::FIELD || left->value_type() != right->value_type() ||
+        !supports_hash_equality(left->value_type())) {
       continue;
     }
 
@@ -398,21 +405,6 @@ RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr
 
   oper = std::move(join_physical_oper);
   return RC::SUCCESS;
-}
-
-bool PhysicalPlanGenerator::can_use_hash_join(JoinLogicalOperator &join_oper)
-{
-  for (const auto &predicate : join_oper.get_join_predicates()) {
-    if (predicate->type() != ExprType::COMPARISON) {
-      continue;
-    }
-    auto *comparison = static_cast<ComparisonExpr *>(predicate.get());
-    if (comparison->comp() == CompOp::EQUAL_TO && comparison->left()->type() == ExprType::FIELD &&
-        comparison->right()->type() == ExprType::FIELD) {
-      return true;
-    }
-  }
-  return false;
 }
 
 RC PhysicalPlanGenerator::create_plan(CalcLogicalOperator &logical_oper, unique_ptr<PhysicalOperator> &oper, Session* session)

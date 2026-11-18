@@ -15,6 +15,8 @@ See the Mulan PSL v2 for more details. */
 #include "sql/optimizer/logical_plan_generator.h"
 #include "sql/expr/expression_iterator.h"
 
+#include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "common/log/log.h"
@@ -42,6 +44,22 @@ See the Mulan PSL v2 for more details. */
 
 using namespace std;
 using namespace common;
+
+namespace
+{
+void collect_referenced_tables(Expression &expression, unordered_set<const Table *> &tables)
+{
+  if (expression.type() == ExprType::FIELD) {
+    tables.insert(static_cast<FieldExpr &>(expression).field().table());
+    return;
+  }
+
+  ExpressionIterator::iterate_child_expr(expression, [&tables](unique_ptr<Expression> &child) {
+    collect_referenced_tables(*child, tables);
+    return RC::SUCCESS;
+  });
+}
+}  // namespace
 
 RC LogicalPlanGenerator::create(Stmt *stmt, unique_ptr<LogicalOperator> &logical_operator)
 {
@@ -108,78 +126,64 @@ RC LogicalPlanGenerator::create_plan(SelectStmt *select_stmt, unique_ptr<Logical
   last_oper = &table_oper;
   unique_ptr<LogicalOperator> predicate_oper;
 
-  RC rc = create_plan(select_stmt->filter_stmt(), predicate_oper);
-  if (OB_FAIL(rc)) {
-    LOG_WARN("failed to create predicate logical plan. rc=%s", strrc(rc));
-    return rc;
-  }
+  const vector<Table *> &tables = select_stmt->tables();
+  vector<vector<unique_ptr<Expression>>> scan_predicates(tables.size());
+  vector<vector<unique_ptr<Expression>>> join_predicates(tables.size());
+  RC rc = RC::SUCCESS;
+  if (tables.size() == 1) {
+    rc = create_plan(select_stmt->filter_stmt(), predicate_oper);
+    if (OB_FAIL(rc)) {
+      LOG_WARN("failed to create predicate logical plan. rc=%s", strrc(rc));
+      return rc;
+    }
+  } else {
+    vector<unique_ptr<Expression>> predicates;
+    rc = create_filter_expressions(select_stmt->join_filter_stmt(), predicates);
+    if (OB_SUCC(rc)) {
+      rc = create_filter_expressions(select_stmt->filter_stmt(), predicates);
+    }
+    if (OB_FAIL(rc)) {
+      LOG_WARN("failed to create join predicates. rc=%s", strrc(rc));
+      return rc;
+    }
+    unordered_map<const Table *, size_t> table_positions;
+    for (size_t i = 0; i < tables.size(); ++i) {
+      table_positions.emplace(tables[i], i);
+    }
 
-  unique_ptr<LogicalOperator> join_filter_oper;
-  rc = create_plan(select_stmt->join_filter_stmt(), join_filter_oper);
-  if (OB_FAIL(rc)) {
-    LOG_WARN("failed to create join predicate logical plan. rc=%s", strrc(rc));
-    return rc;
-  }
+    // ON and WHERE conjuncts can both be evaluated as soon as their input tables are available.
+    for (auto &predicate : predicates) {
+      unordered_set<const Table *> referenced_tables;
+      collect_referenced_tables(*predicate, referenced_tables);
+      size_t last_table = 0;
+      for (const Table *table : referenced_tables) {
+        last_table = max(last_table, table_positions.at(table));
+      }
 
-  vector<unique_ptr<Expression>> pending_join_predicates;
-  if (join_filter_oper) {
-    for (auto &expression : join_filter_oper->expressions()) {
-      if (expression->type() == ExprType::CONJUNCTION) {
-        auto *conjunction = static_cast<ConjunctionExpr *>(expression.get());
-        for (auto &child : conjunction->children()) {
-          pending_join_predicates.emplace_back(std::move(child));
-        }
+      if (referenced_tables.size() <= 1) {
+        scan_predicates[last_table].emplace_back(std::move(predicate));
       } else {
-        pending_join_predicates.emplace_back(std::move(expression));
+        join_predicates[last_table].emplace_back(std::move(predicate));
       }
     }
   }
 
-  const vector<Table *> &tables = select_stmt->tables();
-  unordered_set<string> joined_tables;
-  for (Table *table : tables) {
-    joined_tables.insert(table->name());
-
-    unique_ptr<LogicalOperator> table_get_oper(new TableGetLogicalOperator(table, ReadWriteMode::READ_ONLY));
-    if (table_oper == nullptr) {
+  for (size_t i = 0; i < tables.size(); ++i) {
+    auto table_get_oper = make_unique<TableGetLogicalOperator>(tables[i], ReadWriteMode::READ_ONLY);
+    table_get_oper->set_predicates(std::move(scan_predicates[i]));
+    if (i == 0) {
       table_oper = std::move(table_get_oper);
       continue;
     }
 
     auto join_oper = make_unique<JoinLogicalOperator>();
-    vector<unique_ptr<Expression>> remaining_predicates;
-    for (auto &predicate : pending_join_predicates) {
-      bool all_tables_available = true;
-      auto check_field_table = [&](unique_ptr<Expression> &expression) -> RC {
-        if (expression->type() == ExprType::FIELD) {
-          const auto *field = static_cast<const FieldExpr *>(expression.get());
-          if (joined_tables.count(field->table_name()) == 0) {
-            all_tables_available = false;
-          }
-        }
-        return RC::SUCCESS;
-      };
-      ExpressionIterator::iterate_child_expr(*predicate, check_field_table);
-      if (all_tables_available) {
-        join_oper->add_join_predicate(std::move(predicate));
-      } else {
-        remaining_predicates.emplace_back(std::move(predicate));
-      }
+    for (auto &predicate : join_predicates[i]) {
+      join_oper->add_join_predicate(std::move(predicate));
     }
-    pending_join_predicates = std::move(remaining_predicates);
-
     join_oper->add_child(std::move(table_oper));
     join_oper->add_child(std::move(table_get_oper));
     table_oper = std::move(join_oper);
   }
-
-  // Defensive fallback for a predicate that could not be assigned to a join.
-  for (auto &predicate : pending_join_predicates) {
-    auto residual_oper = make_unique<PredicateLogicalOperator>(std::move(predicate));
-    residual_oper->add_child(std::move(table_oper));
-    table_oper = std::move(residual_oper);
-  }
-
 
   if (predicate_oper) {
     if (*last_oper) {
@@ -217,8 +221,25 @@ RC LogicalPlanGenerator::create_plan(SelectStmt *select_stmt, unique_ptr<Logical
 
 RC LogicalPlanGenerator::create_plan(FilterStmt *filter_stmt, unique_ptr<LogicalOperator> &logical_operator)
 {
-  RC                                  rc = RC::SUCCESS;
   vector<unique_ptr<Expression>> cmp_exprs;
+  RC rc = create_filter_expressions(filter_stmt, cmp_exprs);
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
+
+  unique_ptr<PredicateLogicalOperator> predicate_oper;
+  if (!cmp_exprs.empty()) {
+    unique_ptr<ConjunctionExpr> conjunction_expr(new ConjunctionExpr(ConjunctionExpr::Type::AND, cmp_exprs));
+    predicate_oper = unique_ptr<PredicateLogicalOperator>(new PredicateLogicalOperator(std::move(conjunction_expr)));
+  }
+
+  logical_operator = std::move(predicate_oper);
+  return RC::SUCCESS;
+}
+
+RC LogicalPlanGenerator::create_filter_expressions(FilterStmt *filter_stmt, vector<unique_ptr<Expression>> &predicates)
+{
+  RC rc = RC::SUCCESS;
   const vector<FilterUnit *>    &filter_units = filter_stmt->filter_units();
   for (const FilterUnit *filter_unit : filter_units) {
     const FilterObj &filter_obj_left  = filter_unit->left();
@@ -272,17 +293,9 @@ RC LogicalPlanGenerator::create_plan(FilterStmt *filter_stmt, unique_ptr<Logical
     }
 
     ComparisonExpr *cmp_expr = new ComparisonExpr(filter_unit->comp(), std::move(left), std::move(right));
-    cmp_exprs.emplace_back(cmp_expr);
+    predicates.emplace_back(cmp_expr);
   }
-
-  unique_ptr<PredicateLogicalOperator> predicate_oper;
-  if (!cmp_exprs.empty()) {
-    unique_ptr<ConjunctionExpr> conjunction_expr(new ConjunctionExpr(ConjunctionExpr::Type::AND, cmp_exprs));
-    predicate_oper = unique_ptr<PredicateLogicalOperator>(new PredicateLogicalOperator(std::move(conjunction_expr)));
-  }
-
-  logical_operator = std::move(predicate_oper);
-  return rc;
+  return RC::SUCCESS;
 }
 
 int LogicalPlanGenerator::implicit_cast_cost(AttrType from, AttrType to)

@@ -20,6 +20,9 @@ See the Mulan PSL v2 for more details. */
 #include "session/session.h"
 #include "sql/expr/tuple.h"
 
+#include <algorithm>
+#include <cstring>
+
 PlainCommunicator::PlainCommunicator()
 {
   send_message_delimiter_.assign(1, '\0');
@@ -30,66 +33,46 @@ PlainCommunicator::PlainCommunicator()
 
 RC PlainCommunicator::read_event(SessionEvent *&event)
 {
-  RC rc = RC::SUCCESS;
-
   event = nullptr;
 
-  int data_len = 0;
-  int read_len = 0;
-
-  const int    max_packet_size = 8192;
-  vector<char> buf(max_packet_size);
+  // Keep small requests cheap while allowing SQL containing large vector literals.
+  constexpr size_t max_packet_size = 1024 * 1024;
+  vector<char> buf(8192);
+  size_t data_len = 0;
 
   // 持续接收消息，直到遇到'\0'。将'\0'遇到的后续数据直接丢弃没有处理，因为目前仅支持一收一发的模式
-  while (true) {
-    read_len = ::read(fd_, buf.data() + data_len, max_packet_size - data_len);
+  while (data_len < max_packet_size) {
+    if (data_len == buf.size()) {
+      buf.resize(std::min(buf.size() * 2, max_packet_size));
+    }
+    char *read_start = buf.data() + data_len;
+    const ssize_t read_len = ::read(fd_, read_start, buf.size() - data_len);
     if (read_len < 0) {
-      if (errno == EAGAIN) {
+      if (errno == EAGAIN || errno == EINTR) {
         continue;
       }
-      break;
+      LOG_ERROR("Failed to read socket of %s, %s", addr(), strerror(errno));
+      return RC::IOERR_READ;
     }
     if (read_len == 0) {
-      break;
+      LOG_INFO("The peer has been closed %s", addr());
+      return RC::IOERR_CLOSE;
     }
 
-    if (read_len + data_len > max_packet_size) {
-      data_len += read_len;
-      break;
-    }
-
-    bool msg_end = false;
-    for (int i = 0; i < read_len; i++) {
-      if (buf[data_len + i] == 0) {
-        data_len += i + 1;
-        msg_end = true;
-        break;
-      }
-    }
-
-    if (msg_end) {
-      break;
+    const auto *terminator = static_cast<const char *>(memchr(read_start, '\0', read_len));
+    if (terminator != nullptr) {
+      const size_t query_len = terminator - buf.data();
+      LOG_INFO("receive command(size=%zu): %s", query_len + 1, buf.data());
+      event = new SessionEvent(this);
+      event->set_query(string(buf.data(), query_len));
+      return RC::SUCCESS;
     }
 
     data_len += read_len;
   }
 
-  if (data_len > max_packet_size) {
-    LOG_WARN("The length of sql exceeds the limitation %d", max_packet_size);
-    return RC::IOERR_TOO_LONG;
-  }
-  if (read_len == 0) {
-    LOG_INFO("The peer has been closed %s", addr());
-    return RC::IOERR_CLOSE;
-  } else if (read_len < 0) {
-    LOG_ERROR("Failed to read socket of %s, %s", addr(), strerror(errno));
-    return RC::IOERR_READ;
-  }
-
-  LOG_INFO("receive command(size=%d): %s", data_len, buf.data());
-  event = new SessionEvent(this);
-  event->set_query(string(buf.data()));
-  return rc;
+  LOG_WARN("SQL packet has no terminator within %zu bytes", max_packet_size);
+  return RC::IOERR_TOO_LONG;
 }
 
 RC PlainCommunicator::write_state(SessionEvent *event, bool &need_disconnect)
@@ -174,7 +157,11 @@ RC PlainCommunicator::write_result(SessionEvent *event, bool &need_disconnect)
       return rc;
     }
   }
-  writer_->flush();  // TODO handle error
+  RC flush_rc = writer_->flush();
+  if (OB_FAIL(flush_rc)) {
+    need_disconnect = true;
+    return flush_rc;
+  }
   return rc;
 }
 
@@ -200,77 +187,59 @@ RC PlainCommunicator::write_result_internal(SessionEvent *event, bool &need_disc
   const TupleSchema &schema   = sql_result->tuple_schema();
   const int          cell_num = schema.cell_num();
 
+  // Keep the header pending until the first row can be sent, or EOF confirms an empty result.
+  string response;
   for (int i = 0; i < cell_num; i++) {
-    const TupleCellSpec &spec  = schema.cell_at(i);
-    const char          *alias = spec.alias();
-    if (nullptr != alias || alias[0] != 0) {
-      if (0 != i) {
-        const char *delim = " | ";
-
-        rc = writer_->writen(delim, strlen(delim));
-        if (OB_FAIL(rc)) {
-          LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-          return rc;
-        }
-      }
-
-      int len = strlen(alias);
-
-      rc = writer_->writen(alias, len);
-      if (OB_FAIL(rc)) {
-        LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-        sql_result->close();
-        return rc;
-      }
+    if (i != 0) {
+      response += " | ";
+    }
+    const char *alias = schema.cell_at(i).alias();
+    if (alias != nullptr) {
+      response += alias;
     }
   }
-
   if (cell_num > 0) {
-    char newline = '\n';
-
-    rc = writer_->writen(&newline, 1);
-    if (OB_FAIL(rc)) {
-      LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-      sql_result->close();
-      return rc;
-    }
+    response += '\n';
   }
 
-  rc = RC::SUCCESS;
+  need_disconnect = false;
   if (event->session()->get_execution_mode() == ExecutionMode::CHUNK_ITERATOR
       && event->session()->used_chunk_mode()) {
-    rc = write_chunk_result(sql_result);
+    rc = write_chunk_result(sql_result, response, need_disconnect);
   } else {
-    rc = write_tuple_result(sql_result);
+    rc = write_tuple_result(sql_result, response, need_disconnect);
   }
 
-  if (OB_FAIL(rc)) {
+  const RC close_rc = sql_result->close();
+  if (need_disconnect) {
     return rc;
   }
-
-  if (cell_num == 0) {
-    // 除了select之外，其它的消息通常不会通过operator来返回结果，表头和行数据都是空的
-    // 这里针对这种情况做特殊处理，当表头和行数据都是空的时候，就返回处理的结果
-    // 可能是insert/delete等操作，不直接返回给客户端数据，这里把处理结果返回给客户端
-    RC rc_close = sql_result->close();
-    if (rc == RC::SUCCESS) {
-      rc = rc_close;
-    }
+  if (OB_SUCC(rc)) {
+    rc = close_rc;
+  }
+  if (OB_FAIL(rc) || cell_num == 0) {
     sql_result->set_return_code(rc);
     return write_state(event, need_disconnect);
-  } else {
-    need_disconnect = false;
   }
 
-  RC rc_close = sql_result->close();
-  if (OB_SUCC(rc)) {
-    rc = rc_close;
+  if (!response.empty()) {
+    return write_row(response, need_disconnect);
   }
-
   return rc;
 }
 
-RC PlainCommunicator::write_tuple_result(SqlResult *sql_result)
+RC PlainCommunicator::write_row(string &response, bool &need_disconnect)
+{
+  const RC rc = writer_->writen(response.data(), response.size());
+  if (OB_FAIL(rc)) {
+    LOG_WARN("failed to send data to client. err=%s", strerror(errno));
+    need_disconnect = true;
+  }
+  response.clear();
+  return rc;
+}
+
+RC PlainCommunicator::write_tuple_result(SqlResult *sql_result, string &response, bool &need_disconnect)
 {
   RC rc = RC::SUCCESS;
   Tuple *tuple = nullptr;
@@ -280,40 +249,22 @@ RC PlainCommunicator::write_tuple_result(SqlResult *sql_result)
     int cell_num = tuple->cell_num();
     for (int i = 0; i < cell_num; i++) {
       if (i != 0) {
-        const char *delim = " | ";
-
-        rc = writer_->writen(delim, strlen(delim));
-        if (OB_FAIL(rc)) {
-          LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-          sql_result->close();
-          return rc;
-        }
+        response += " | ";
       }
 
       Value value;
       rc = tuple->cell_at(i, value);
       if (rc != RC::SUCCESS) {
         LOG_WARN("failed to get tuple cell value. rc=%s", strrc(rc));
-        sql_result->close();
         return rc;
       }
 
-      string cell_str = value.to_string();
-
-      rc = writer_->writen(cell_str.data(), cell_str.size());
-      if (OB_FAIL(rc)) {
-        LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-        sql_result->close();
-        return rc;
-      }
+      response += value.to_string();
     }
 
-    char newline = '\n';
-
-    rc = writer_->writen(&newline, 1);
+    response += '\n';
+    rc = write_row(response, need_disconnect);
     if (OB_FAIL(rc)) {
-      LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-      sql_result->close();
       return rc;
     }
   }
@@ -324,7 +275,7 @@ RC PlainCommunicator::write_tuple_result(SqlResult *sql_result)
   return rc;
 }
 
-RC PlainCommunicator::write_chunk_result(SqlResult *sql_result)
+RC PlainCommunicator::write_chunk_result(SqlResult *sql_result, string &response, bool &need_disconnect)
 {
   RC rc = RC::SUCCESS;
   Chunk chunk;
@@ -333,33 +284,13 @@ RC PlainCommunicator::write_chunk_result(SqlResult *sql_result)
     for (int row_idx = 0; row_idx < chunk.rows(); row_idx++) {
       for (int col_idx = 0; col_idx < col_num; col_idx++) {
         if (col_idx != 0) {
-          const char *delim = " | ";
-
-          rc = writer_->writen(delim, strlen(delim));
-          if (OB_FAIL(rc)) {
-            LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-            sql_result->close();
-            return rc;
-          }
+          response += " | ";
         }
-
-        Value value = chunk.get_value(col_idx, row_idx);
-
-        string cell_str = value.to_string();
-
-        rc = writer_->writen(cell_str.data(), cell_str.size());
-        if (OB_FAIL(rc)) {
-          LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-          sql_result->close();
-          return rc;
-        }
+        response += chunk.get_value(col_idx, row_idx).to_string();
       }
-      char newline = '\n';
-
-      rc = writer_->writen(&newline, 1);
+      response += '\n';
+      rc = write_row(response, need_disconnect);
       if (OB_FAIL(rc)) {
-        LOG_WARN("failed to send data to client. err=%s", strerror(errno));
-        sql_result->close();
         return rc;
       }
     }

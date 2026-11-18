@@ -83,7 +83,10 @@ bool RecordPageIterator::has_next() { return -1 != next_slot_num_; }
 
 RC RecordPageIterator::next(Record &record)
 {
-  record_page_handler_->get_record(RID(page_num_, next_slot_num_), record);
+  RC rc = record_page_handler_->get_record(RID(page_num_, next_slot_num_), record);
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
 
   if (next_slot_num_ >= 0) {
     next_slot_num_ = bitmap_.next_setted_bit(next_slot_num_ + 1);
@@ -282,6 +285,19 @@ RC RowRecordPageHandler::insert_record(const char *data, RID *rid)
     return RC::RECORD_NOMEM;
   }
 
+  LobLocator locator;
+  if (lob_handler_ != nullptr) {
+    if (page_header_->record_real_size != sizeof(locator)) {
+      return RC::INTERNAL;
+    }
+    locator.length = lob_handler_->record_size();
+    RC rc = lob_handler_->insert_data(locator.offset, locator.length, data);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+    data = reinterpret_cast<const char *>(&locator);
+  }
+
   // 找到空闲位置
   Bitmap bitmap(bitmap_, page_header_->record_capacity);
   int    index = bitmap.next_unsetted_bit(0);
@@ -292,7 +308,9 @@ RC RowRecordPageHandler::insert_record(const char *data, RID *rid)
   RC rc = log_handler_.insert_record(frame_, RID(get_page_num(), index), data);
   if (OB_FAIL(rc)) {
     LOG_ERROR("Failed to insert record. page_num %d:%d. rc=%s", disk_buffer_pool_->file_desc(), frame_->page_num(), strrc(rc));
-    // return rc; // ignore errors
+    bitmap.clear_bit(index);
+    page_header_->record_num--;
+    return rc;
   }
 
   // assert index < page_header_->record_capacity
@@ -369,7 +387,23 @@ RC RowRecordPageHandler::update_record(const RID &rid, const char *data)
 
   Bitmap bitmap(bitmap_, page_header_->record_capacity);
   if (bitmap.get_bit(rid.slot_num)) {
-    frame_->mark_dirty();
+    LobLocator locator;
+    if (lob_handler_ != nullptr) {
+      if (page_header_->record_real_size != sizeof(locator)) {
+        return RC::INTERNAL;
+      }
+      locator.length = lob_handler_->record_size();
+      RC rc = lob_handler_->insert_data(locator.offset, locator.length, data);
+      if (OB_FAIL(rc)) {
+        return rc;
+      }
+      data = reinterpret_cast<const char *>(&locator);
+    }
+
+    RC rc = log_handler_.update_record(frame_, rid, data);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
 
     char *record_data = get_record_data(rid.slot_num);
     if (record_data == data) {
@@ -378,12 +412,7 @@ RC RowRecordPageHandler::update_record(const RID &rid, const char *data)
       memcpy(record_data, data, page_header_->record_real_size);
     }
 
-    RC rc = log_handler_.update_record(frame_, rid, data);
-    if (OB_FAIL(rc)) {
-      LOG_ERROR("Failed to update record. page_num %d:%d. rc=%s", 
-                disk_buffer_pool_->file_desc(), frame_->page_num(), strrc(rc));
-      // return rc; // ignore errors
-    }
+    frame_->mark_dirty();
 
     return RC::SUCCESS;
   } else {
@@ -406,8 +435,27 @@ RC RowRecordPageHandler::get_record(const RID &rid, Record &record)
     return RC::RECORD_NOT_EXIST;
   }
 
+  if (lob_handler_ != nullptr) {
+    LobLocator locator;
+    if (page_header_->record_real_size != sizeof(locator)) {
+      return RC::INTERNAL;
+    }
+    memcpy(&locator, get_record_data(rid.slot_num), sizeof(locator));
+    if (locator.length != lob_handler_->record_size()) {
+      return RC::INVALID_ARGUMENT;
+    }
+    RC rc = record.new_record(lob_handler_->record_size());
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+    rc = lob_handler_->get_data(locator.offset, locator.length, record.data());
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+  } else {
+    record.set_data(get_record_data(rid.slot_num), page_header_->record_real_size);
+  }
   record.set_rid(rid);
-  record.set_data(get_record_data(rid.slot_num), page_header_->record_real_size);
   return RC::SUCCESS;
 }
 
@@ -521,7 +569,7 @@ RC RecordFileHandler::init(
   RC rc = init_free_pages();
 
   LOG_INFO("open record file handle done. rc=%s", strrc(rc));
-  return RC::SUCCESS;
+  return rc;
 }
 
 void RecordFileHandler::close()
@@ -550,7 +598,7 @@ RC RecordFileHandler::init_free_pages()
   while (bp_iterator.has_next()) {
     current_page_num = bp_iterator.next();
 
-    rc = record_page_handler->init(*disk_buffer_pool_, *log_handler_, current_page_num, ReadWriteMode::READ_ONLY);
+    rc = record_page_handler->init(*disk_buffer_pool_, *log_handler_, current_page_num, ReadWriteMode::READ_ONLY, lob_handler_);
     if (rc != RC::SUCCESS) {
       LOG_WARN("failed to init record page handler. page num=%d, rc=%d:%s", current_page_num, rc, strrc(rc));
       return rc;
@@ -580,7 +628,7 @@ RC RecordFileHandler::insert_record(const char *data, int record_size, RID *rid)
   while (!free_pages_.empty()) {
     current_page_num = *free_pages_.begin();
 
-    ret = record_page_handler->init(*disk_buffer_pool_, *log_handler_, current_page_num, ReadWriteMode::READ_WRITE);
+    ret = record_page_handler->init(*disk_buffer_pool_, *log_handler_, current_page_num, ReadWriteMode::READ_WRITE, lob_handler_);
     if (OB_FAIL(ret)) {
       lock_.unlock();
       LOG_WARN("failed to init record page handler. page num=%d, rc=%d:%s", current_page_num, ret, strrc(ret));
@@ -658,7 +706,7 @@ RC RecordFileHandler::delete_record(const RID *rid)
 
   unique_ptr<RecordPageHandler> record_page_handler(RecordPageHandler::create(storage_format_));
 
-  rc = record_page_handler->init(*disk_buffer_pool_, *log_handler_, rid->page_num, ReadWriteMode::READ_WRITE);
+  rc = record_page_handler->init(*disk_buffer_pool_, *log_handler_, rid->page_num, ReadWriteMode::READ_WRITE, lob_handler_);
   if (OB_FAIL(rc)) {
     LOG_ERROR("Failed to init record page handler.page number=%d. rc=%s", rid->page_num, strrc(rc));
     return rc;
@@ -684,7 +732,7 @@ RC RecordFileHandler::get_record(const RID &rid, Record &record)
 {
   unique_ptr<RecordPageHandler> page_handler(RecordPageHandler::create(storage_format_));
 
-  RC rc = page_handler->init(*disk_buffer_pool_, *log_handler_, rid.page_num, ReadWriteMode::READ_WRITE);
+  RC rc = page_handler->init(*disk_buffer_pool_, *log_handler_, rid.page_num, ReadWriteMode::READ_WRITE, lob_handler_);
   if (OB_FAIL(rc)) {
     LOG_ERROR("Failed to init record page handler.page number=%d", rid.page_num);
     return rc;
@@ -705,7 +753,7 @@ RC RecordFileHandler::get_record(const RID &rid, Record &record)
 RC RecordFileHandler::update_record(const RID &rid, const char *data)
 {
   unique_ptr<RecordPageHandler> page_handler(RecordPageHandler::create(storage_format_));
-  RC rc = page_handler->init(*disk_buffer_pool_, *log_handler_, rid.page_num, ReadWriteMode::READ_WRITE);
+  RC rc = page_handler->init(*disk_buffer_pool_, *log_handler_, rid.page_num, ReadWriteMode::READ_WRITE, lob_handler_);
   if (OB_FAIL(rc)) {
     LOG_ERROR("Failed to init record page handler. page number=%d", rid.page_num);
     return rc;
@@ -717,7 +765,7 @@ RC RecordFileHandler::visit_record(const RID &rid, function<bool(Record &)> upda
 {
   unique_ptr<RecordPageHandler> page_handler(RecordPageHandler::create(storage_format_));
 
-  RC rc = page_handler->init(*disk_buffer_pool_, *log_handler_, rid.page_num, ReadWriteMode::READ_WRITE);
+  RC rc = page_handler->init(*disk_buffer_pool_, *log_handler_, rid.page_num, ReadWriteMode::READ_WRITE, lob_handler_);
   if (OB_FAIL(rc)) {
     LOG_ERROR("Failed to init record page handler.page number=%d", rid.page_num);
     return rc;

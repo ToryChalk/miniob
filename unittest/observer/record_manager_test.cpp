@@ -32,6 +32,85 @@ See the Mulan PSL v2 for more details. */
 using namespace std;
 using namespace common;
 
+TEST(RecordFileHandler, oversized_rows)
+{
+  char directory[] = "/tmp/miniob-overflow-XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(directory));
+  const string data_path = string(directory) + "/rows.data";
+  const string lob_path = string(directory) + "/rows.lob";
+  const int row_size = 65540;
+  const string original(row_size, 'a');
+  const string changed(row_size, 'b');
+  RID rid;
+
+  {
+    VacuousLogHandler log;
+    BufferPoolManager manager;
+    ASSERT_EQ(RC::SUCCESS, manager.init(make_unique<VacuousDoubleWriteBuffer>()));
+    ASSERT_EQ(RC::SUCCESS, manager.create_file(data_path.c_str()));
+    DiskBufferPool *pool = nullptr;
+    ASSERT_EQ(RC::SUCCESS, manager.open_file(log, data_path.c_str(), pool));
+    LobFileHandler lob(row_size);
+    ASSERT_EQ(RC::SUCCESS, lob.create_file(lob_path.c_str()));
+    RecordFileHandler records(StorageFormat::ROW_FORMAT);
+    ASSERT_EQ(RC::SUCCESS, records.init(*pool, log, nullptr, &lob));
+    ASSERT_EQ(RC::SUCCESS, records.insert_record(original.data(), sizeof(LobLocator), &rid));
+    Record record;
+    ASSERT_EQ(RC::SUCCESS, records.get_record(rid, record));
+    ASSERT_EQ(original, string(record.data(), record.len()));
+    ASSERT_EQ(RC::SUCCESS, records.update_record(rid, changed.data()));
+    ASSERT_EQ(RC::SUCCESS, records.visit_record(rid, [](Record &row) {
+      row.data()[0] = 'c';
+      return true;
+    }));
+    ASSERT_EQ(RC::SUCCESS, pool->flush_all_pages());
+    records.close();
+    ASSERT_EQ(RC::SUCCESS, manager.close_file(data_path.c_str()));
+  }
+
+  {
+    VacuousLogHandler log;
+    BufferPoolManager manager;
+    ASSERT_EQ(RC::SUCCESS, manager.init(make_unique<VacuousDoubleWriteBuffer>()));
+    DiskBufferPool *pool = nullptr;
+    ASSERT_EQ(RC::SUCCESS, manager.open_file(log, data_path.c_str(), pool));
+    LobFileHandler lob(row_size);
+    ASSERT_EQ(RC::SUCCESS, lob.open_file(lob_path.c_str()));
+    RecordFileHandler records(StorageFormat::ROW_FORMAT);
+    ASSERT_EQ(RC::SUCCESS, records.init(*pool, log, nullptr, &lob));
+    Record record;
+    ASSERT_EQ(RC::SUCCESS, records.get_record(rid, record));
+    ASSERT_EQ(row_size, record.len());
+    ASSERT_EQ('c', record.data()[0]);
+    ASSERT_EQ(changed.substr(1), string(record.data() + 1, record.len() - 1));
+
+    // Recovery reads and writes the physical locator without interpreting it as a row.
+    RowRecordPageHandler page;
+    ASSERT_EQ(RC::SUCCESS, page.init(*pool, log, rid.page_num, ReadWriteMode::READ_WRITE));
+    Record locator;
+    ASSERT_EQ(RC::SUCCESS, page.get_record(rid, locator));
+    ASSERT_EQ(sizeof(LobLocator), locator.len());
+    string saved_locator(locator.data(), locator.len());
+    ASSERT_EQ(RC::SUCCESS, page.delete_record(&rid));
+    ASSERT_EQ(RC::SUCCESS, page.recover_insert_record(saved_locator.data(), rid));
+    page.cleanup();
+    ASSERT_EQ(RC::SUCCESS, records.get_record(rid, record));
+    ASSERT_EQ('c', record.data()[0]);
+
+    // Truncation must propagate as an I/O error through the page iterator.
+    filesystem::resize_file(lob_path, 1);
+    ASSERT_EQ(RC::SUCCESS, page.init(*pool, log, rid.page_num, ReadWriteMode::READ_ONLY, &lob));
+    RecordPageIterator iterator;
+    iterator.init(&page);
+    ASSERT_TRUE(iterator.has_next());
+    EXPECT_EQ(RC::IOERR_READ, iterator.next(record));
+    page.cleanup();
+    records.close();
+    ASSERT_EQ(RC::SUCCESS, manager.close_file(data_path.c_str()));
+  }
+  filesystem::remove_all(directory);
+}
+
 TEST(RecordPageHandler, test_record_page_handler)
 {
   VacuousLogHandler log_handler;

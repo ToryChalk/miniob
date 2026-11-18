@@ -719,15 +719,17 @@ RC MysqlCommunicator::write_state(SessionEvent *event, bool &need_disconnect)
     err_packet.error_message             = buf;
     rc                                   = send_packet(err_packet);
   }
+  if (rc == RC::SUCCESS) {
+    rc = writer_->flush();
+  }
   if (rc != RC::SUCCESS) {
-    LOG_WARN("failed to send ok packet to client. addr=%s, error=%s", addr(), strrc(rc));
+    LOG_WARN("failed to send state packet to client. addr=%s, error=%s", addr(), strrc(rc));
     need_disconnect = true;
   } else {
     need_disconnect = false;
   }
 
   delete[] buf;
-  writer_->flush();
   return rc;
 }
 
@@ -757,8 +759,9 @@ RC MysqlCommunicator::write_result(SessionEvent *event, bool &need_disconnect)
 
     // send result set
     // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_query_response_text_resultset.html
-    RC rc = sql_result->open();
+    rc = sql_result->open();
     if (rc != RC::SUCCESS) {
+      sql_result->close();
       sql_result->set_return_code(rc);
       return write_state(event, need_disconnect);
     }
@@ -784,7 +787,13 @@ RC MysqlCommunicator::write_result(SessionEvent *event, bool &need_disconnect)
   if (rc == RC::SUCCESS) {
     rc = close_rc;
   }
-  writer_->flush();
+  if (!need_disconnect) {
+    RC flush_rc = writer_->flush();
+    if (OB_FAIL(flush_rc)) {
+      need_disconnect = true;
+      return flush_rc;
+    }
+  }
   return rc;
 }
 
@@ -944,12 +953,20 @@ RC MysqlCommunicator::send_result_rows(SessionEvent *event, SqlResult *sql_resul
   vector<char> packet;
   packet.resize(4 * 1024 * 1024);  // TODO warning: length cannot be fix
 
+  need_disconnect = false;
   int    affected_rows = 0;
   if (event->session()->get_execution_mode() == ExecutionMode::CHUNK_ITERATOR
       && event->session()->used_chunk_mode()) {
     rc = write_chunk_result(sql_result, packet, affected_rows, need_disconnect);
   } else {
     rc = write_tuple_result(sql_result, packet, affected_rows, need_disconnect);
+  }
+  if (need_disconnect) {
+    return rc;
+  }
+  if (rc != RC::SUCCESS && rc != RC::RECORD_EOF) {
+    sql_result->set_return_code(rc);
+    return write_state(event, need_disconnect);
   }
 
   // 所有行发送完成后，发送一个EOF或OK包
@@ -967,7 +984,7 @@ RC MysqlCommunicator::send_result_rows(SessionEvent *event, SqlResult *sql_resul
   }
 
   LOG_TRACE("send rows to client done");
-  need_disconnect = false;
+  need_disconnect = OB_FAIL(rc);
   return rc;
 }
 
@@ -989,17 +1006,13 @@ RC MysqlCommunicator::write_tuple_result(SqlResult *sql_result, vector<char> &pa
     // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_query_response_text_resultset_row.html
     // note: if some field is null, send a 0xFB
     char *buf = packet.data();
-    int   pos = 0;
-
-    pos += 3;
-    pos += store_int1(buf + pos, sequence_id_++);
+    int   pos = 4;
 
     Value value;
     for (int i = 0; i < cell_num; i++) {
       rc = tuple->cell_at(i, value);
-      if (rc != RC::SUCCESS) {
-        sql_result->set_return_code(rc);
-        break;  // TODO send error packet
+      if (OB_FAIL(rc)) {
+        return rc;
       }
 
       pos += store_lenenc_string(buf + pos, value.to_string().c_str());
@@ -1007,6 +1020,7 @@ RC MysqlCommunicator::write_tuple_result(SqlResult *sql_result, vector<char> &pa
 
     int payload_length = pos - 4;
     store_int3(buf, payload_length);
+    store_int1(buf + 3, sequence_id_++);
     rc = writer_->writen(buf, pos);
     if (OB_FAIL(rc)) {
       LOG_WARN("failed to send row packet to client. addr=%s, error=%s", addr(), strerror(errno));

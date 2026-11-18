@@ -39,7 +39,8 @@ HeapTableEngine::~HeapTableEngine()
 RC HeapTableEngine::insert_record(Record &record)
 {
   RC rc = RC::SUCCESS;
-  rc    = record_handler_->insert_record(record.data(), table_meta_->record_size(), &record.rid());
+  const int slot_size = table_->lob_handler_ == nullptr ? table_meta_->record_size() : sizeof(LobLocator);
+  rc = record_handler_->insert_record(record.data(), slot_size, &record.rid());
   if (rc != RC::SUCCESS) {
     LOG_ERROR("Insert record failed. table name=%s, rc=%s", table_meta_->name(), strrc(rc));
     return rc;
@@ -346,6 +347,22 @@ RC HeapTableEngine::init()
     return rc;
   }
 
+  // Keep the logical row layout unchanged; only oversized heap rows use locators.
+  constexpr int max_inline_row_size = (BP_PAGE_DATA_SIZE & ~7) - ((sizeof(PageHeader) + 8) & ~7);
+  if (table_meta_->storage_format() == StorageFormat::ROW_FORMAT &&
+      table_meta_->record_size() > max_inline_row_size) {
+    auto lob_handler = make_unique<LobFileHandler>(table_meta_->record_size());
+    const string lob_file = table_lob_file(db_->path().c_str(), table_meta_->name());
+    rc = lob_handler->open_file(lob_file.c_str());
+    if (rc == RC::FILE_NOT_EXIST) {
+      rc = lob_handler->create_file(lob_file.c_str());
+    }
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+    table_->lob_handler_ = lob_handler.release();
+  }
+
   record_handler_ = new RecordFileHandler(table_meta_->storage_format());
 
   rc = record_handler_->init(*data_buffer_pool_, db_->log_handler(), table_meta_, table_->lob_handler_);
@@ -361,8 +378,10 @@ RC HeapTableEngine::init()
 
 RC HeapTableEngine::open()
 {
-  RC rc = RC::SUCCESS;
-  init();
+  RC rc = init();
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
   const int index_num = table_meta_->index_num();
   for (int i = 0; i < index_num; i++) {
     const IndexMeta *index_meta = table_meta_->index(i);

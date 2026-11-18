@@ -21,7 +21,7 @@ class CalcPhysicalOperator : public PhysicalOperator
 {
 public:
   CalcPhysicalOperator(vector<unique_ptr<Expression>> &&expressions)
-      : expressions_(std::move(expressions)), tuple_(expressions_)
+      : expressions_(std::move(expressions))
   {}
 
   virtual ~CalcPhysicalOperator() = default;
@@ -32,24 +32,21 @@ public:
   string name() const override { return "CALC"; }
   string param() const override { return ""; }
 
-  RC open(Trx *trx) override { return RC::SUCCESS; }
+  RC open(Trx *trx) override
+  {
+    emitted_ = false;
+    tuple_ = ValueListTuple{};
+    // Evaluate the single result row before the communicator sends result metadata.
+    ExpressionTuple<unique_ptr<Expression>> expressions(expressions_);
+    return ValueListTuple::make(expressions, tuple_);
+  }
+
   RC next() override
   {
-    RC rc = RC::SUCCESS;
     if (emitted_) {
-      rc = RC::RECORD_EOF;
-      return rc;
+      return RC::RECORD_EOF;
     }
     emitted_ = true;
-
-    int cell_num = tuple_.cell_num();
-    for (int i = 0; i < cell_num; i++) {
-      Value value;
-      rc = tuple_.cell_at(i, value);
-      if (OB_FAIL(rc)) {
-        return rc;
-      }
-    }
     return RC::SUCCESS;
   }
   RC close() override { return RC::SUCCESS; }
@@ -69,7 +66,7 @@ public:
   }
 
 private:
-  vector<unique_ptr<Expression>>          expressions_;
-  ExpressionTuple<unique_ptr<Expression>> tuple_;
-  bool                                    emitted_ = false;
+  vector<unique_ptr<Expression>> expressions_;
+  ValueListTuple                 tuple_;
+  bool                           emitted_ = false;
 };

@@ -124,6 +124,18 @@ RC PersistHandler::remove_file(const char *file_name)
   return rc;
 }
 
+RC PersistHandler::sync()
+{
+  if (file_desc_ < 0) {
+    return RC::FILE_NOT_OPENED;
+  }
+  int result;
+  do {
+    result = fsync(file_desc_);
+  } while (result < 0 && errno == EINTR);
+  return result == 0 ? RC::SUCCESS : RC::IOERR_WRITE;
+}
+
 RC PersistHandler::write_file(int size, const char *data, int64_t *out_size)
 {
   RC rc = RC::SUCCESS;

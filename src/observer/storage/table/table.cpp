@@ -37,6 +37,7 @@ See the Mulan PSL v2 for more details. */
 
 Table::~Table()
 {
+  engine_.reset();
   if (lob_handler_ != nullptr) {
     delete lob_handler_;
     lob_handler_ = nullptr;

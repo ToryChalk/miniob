@@ -1,0 +1,20 @@
+-- echo Invalid vector dimensions keep the connection usable
+CREATE TABLE vector_basic_test (id INT, v VECTOR(3));
+INSERT INTO vector_basic_test VALUES (1, STRING_TO_VECTOR('[-3.47,6.54,3.27]'));
+SELECT DISTANCE(STRING_TO_VECTOR('[-4.32,-0.88,-5.62,-8.03,1.65]'), STRING_TO_VECTOR('[-6.16,-6.76,-2.71,-9.23,8.05]'), 'COSINE') AS dist_cosine;
+SELECT DISTANCE(STRING_TO_VECTOR('[6.8,9.34,9.74,-3.75,3.57]'), STRING_TO_VECTOR('[-6.05,-4.12,5.24,-2.52,-1.72]'), 'EUCLIDEAN') AS dist_euc;
+SELECT DISTANCE(STRING_TO_VECTOR('[-6.25,4.76,-5.15,-5.8,-5.54]'), STRING_TO_VECTOR('[-1.38,8.39,9.48,-4.8,6.58]'), 'DOT') AS dist_dot;
+SELECT DISTANCE(STRING_TO_VECTOR('[9.22,-0.9,9.31,-3.35]'), STRING_TO_VECTOR('[-9.44,1.5,9.56,-3.32,-6.73]'), 'DOT') AS dist_dot;
+SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2]'), 'DOT') AS dist_dot FROM vector_basic_test;
+SELECT STRING_TO_VECTOR('[1, ]') AS bad_vector;
+SELECT id, VECTOR_TO_STRING(v) AS vec_str FROM vector_basic_test;
+
+-- echo Default and maximum vector column sizes
+CREATE TABLE vector_large_test (id INT, d VECTOR, v VECTOR(16383));
+INSERT INTO vector_large_test VALUES (3, STRING_TO_VECTOR('[1.25,-2e0]'), STRING_TO_VECTOR('[3.5,4]'));
+CREATE INDEX vector_large_test_id ON vector_large_test (id);
+SELECT VECTOR_TO_STRING(d) AS default_vec, VECTOR_TO_STRING(v) AS max_vec FROM vector_large_test WHERE id = 3;
+UPDATE vector_large_test SET v = STRING_TO_VECTOR('[0,-1.25,3]') WHERE id = 3;
+SELECT DISTANCE(v, STRING_TO_VECTOR('[0,4,0]'), 'DOT') AS dist_dot FROM vector_large_test WHERE id = 3;
+DELETE FROM vector_large_test WHERE id = 3;
+SELECT id FROM vector_large_test WHERE id = 3;

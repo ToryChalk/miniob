@@ -1,0 +1,29 @@
+CREATE TABLE join_table_1(id int, name char(20));
+CREATE TABLE join_table_2(id int, age int);
+CREATE TABLE join_table_3(id int, level int);
+INSERT INTO join_table_1 VALUES (1, 'a');
+INSERT INTO join_table_1 VALUES (2, 'b');
+INSERT INTO join_table_2 VALUES (1, 20);
+INSERT INTO join_table_2 VALUES (2, 21);
+INSERT INTO join_table_3 VALUES (1, 30);
+INSERT INTO join_table_3 VALUES (3, 31);
+
+SET execution_mode='chunk_iterator';
+-- ensure:hashjoin*2 SELECT join_table_1.id, join_table_1.name, join_table_2.age, join_table_3.level FROM join_table_1 INNER JOIN join_table_2 ON join_table_1.id=join_table_2.id, join_table_3 WHERE join_table_1.id=join_table_3.id;
+SELECT join_table_1.id, join_table_1.name, join_table_2.age, join_table_3.level FROM join_table_1 INNER JOIN join_table_2 ON join_table_1.id=join_table_2.id, join_table_3 WHERE join_table_1.id=join_table_3.id;
+SELECT join_table_1.id, join_table_1.name, join_table_2.age, join_table_3.level FROM join_table_3, join_table_1 INNER JOIN join_table_2 ON join_table_1.id=join_table_2.id AND join_table_2.age>20 WHERE join_table_1.id=join_table_3.id;
+
+CREATE TABLE join_float_left(id int, n float);
+CREATE TABLE join_float_right(id int, n float);
+INSERT INTO join_float_left VALUES (1, 1.0);
+INSERT INTO join_float_right VALUES (1, 1.0000005);
+-- ensure:nlj SELECT join_float_left.id FROM join_float_left INNER JOIN join_float_right ON join_float_left.n=join_float_right.n;
+SELECT join_float_left.id FROM join_float_left INNER JOIN join_float_right ON join_float_left.n=join_float_right.n;
+-- ensure:hashjoin SELECT join_float_left.id FROM join_float_left INNER JOIN join_float_right ON join_float_left.id=join_float_right.id AND join_float_left.n=join_float_right.n;
+SELECT join_float_left.id FROM join_float_left INNER JOIN join_float_right ON join_float_left.id=join_float_right.id AND join_float_left.n=join_float_right.n;
+SELECT join_float_left.id FROM join_float_left INNER JOIN join_float_right ON join_float_left.id=join_float_right.id INNER JOIN join_table_1 ON join_float_left.n=join_table_1.id;
+SET hash_join=0;
+SELECT join_float_left.id FROM join_float_left INNER JOIN join_float_right ON join_float_left.n=join_float_right.n;
+
+CREATE INDEX join_age ON join_table_2(age);
+-- sort SELECT join_table_1.id, join_table_2.id FROM join_table_1, join_table_2 WHERE join_table_2.age=20;

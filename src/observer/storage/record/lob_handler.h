@@ -14,6 +14,13 @@ See the Mulan PSL v2 for more details. */
 #include "common/lang/sstream.h"
 #include "common/types.h"
 #include "storage/persist/persist.h"
+#include <mutex>
+
+struct LobLocator
+{
+  int64_t offset;
+  int64_t length;
+};
 
 /**
  * @brief 管理LOB文件中的 LOB 对象
@@ -22,7 +29,7 @@ See the Mulan PSL v2 for more details. */
 class LobFileHandler
 {
 public:
-  LobFileHandler() {}
+  explicit LobFileHandler(int record_size = 0) : record_size_(record_size) {}
 
   ~LobFileHandler() { close_file(); }
 
@@ -34,8 +41,12 @@ public:
 
   RC insert_data(int64_t &offset, int64_t length, const char *data);
 
-  RC get_data(int64_t offset, int64_t length, char *data) { return file_.read_at(offset, length, data); }
+  RC get_data(int64_t offset, int64_t length, char *data);
+
+  int record_size() const { return record_size_; }
 
 private:
   PersistHandler file_;
+  std::mutex     mutex_;
+  int            record_size_;
 };
