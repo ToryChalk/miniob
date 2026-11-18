@@ -360,35 +360,39 @@ RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr
   collect_join_table_names(*child_opers[1], right_tables);
 
   vector<pair<unique_ptr<Expression>, unique_ptr<Expression>>> join_keys;
-  for (const auto &predicate : join_oper.get_join_predicates()) {
-    if (predicate->type() != ExprType::COMPARISON) {
-      continue;
+  auto predicates = std::move(join_oper.get_join_predicates());
+  vector<unique_ptr<Expression>> residual_predicates;
+  for (auto &predicate : predicates) {
+    bool used_as_hash_key = false;
+    if (predicate->type() == ExprType::COMPARISON) {
+      auto *comparison = static_cast<ComparisonExpr *>(predicate.get());
+      const Expression *left = comparison->left().get();
+      const Expression *right = comparison->right().get();
+      if (comparison->comp() == CompOp::EQUAL_TO && left->type() == ExprType::FIELD &&
+          right->type() == ExprType::FIELD && left->value_type() == right->value_type() &&
+          supports_hash_equality(left->value_type())) {
+        const auto *left_field = static_cast<const FieldExpr *>(left);
+        const auto *right_field = static_cast<const FieldExpr *>(right);
+        if (left_tables.count(left_field->table_name()) != 0 && right_tables.count(right_field->table_name()) != 0) {
+          join_keys.emplace_back(left->copy(), right->copy());
+          used_as_hash_key = true;
+        } else if (right_tables.count(left_field->table_name()) != 0 &&
+                   left_tables.count(right_field->table_name()) != 0) {
+          join_keys.emplace_back(right->copy(), left->copy());
+          used_as_hash_key = true;
+        }
+      }
     }
-    auto *comparison = static_cast<ComparisonExpr *>(predicate.get());
-    const Expression *left = comparison->left().get();
-    const Expression *right = comparison->right().get();
-    if (comparison->comp() != CompOp::EQUAL_TO || left->type() != ExprType::FIELD ||
-        right->type() != ExprType::FIELD || left->value_type() != right->value_type() ||
-        !supports_hash_equality(left->value_type())) {
-      continue;
-    }
-
-    const auto *left_field = static_cast<const FieldExpr *>(left);
-    const auto *right_field = static_cast<const FieldExpr *>(right);
-    if (left_tables.count(left_field->table_name()) != 0 && right_tables.count(right_field->table_name()) != 0) {
-      join_keys.emplace_back(left->copy(), right->copy());
-    } else if (right_tables.count(left_field->table_name()) != 0 &&
-               left_tables.count(right_field->table_name()) != 0) {
-      join_keys.emplace_back(right->copy(), left->copy());
+    if (!used_as_hash_key) {
+      residual_predicates.emplace_back(std::move(predicate));
     }
   }
 
-  auto predicates = std::move(join_oper.get_join_predicates());
   unique_ptr<PhysicalOperator> join_physical_oper;
   if (session->hash_join_on() && !join_keys.empty()) {
-    join_physical_oper = make_unique<HashJoinPhysicalOperator>(std::move(join_keys), std::move(predicates));
+    join_physical_oper = make_unique<HashJoinPhysicalOperator>(std::move(join_keys), std::move(residual_predicates));
   } else {
-    join_physical_oper = make_unique<NestedLoopJoinPhysicalOperator>(std::move(predicates));
+    join_physical_oper = make_unique<NestedLoopJoinPhysicalOperator>(std::move(residual_predicates));
   }
 
   for (auto &child_oper : child_opers) {
