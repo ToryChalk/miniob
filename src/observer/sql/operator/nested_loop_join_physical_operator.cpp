@@ -26,19 +26,28 @@ RC NestedLoopJoinPhysicalOperator::open(Trx *trx)
   if (OB_FAIL(rc)) {
     return rc;
   }
-  rc = left_->next();
-  if (OB_FAIL(rc)) {
-    left_->close();
-    return rc;
-  }
-  left_tuple_ = left_->current_tuple();
-  joined_tuple_.set_left(left_tuple_);
 
   rc = right_->open(trx);
   if (OB_FAIL(rc)) {
     left_->close();
+    left_ = nullptr;
     return rc;
   }
+
+  rc = left_->next();
+  if (rc == RC::RECORD_EOF) {
+    // An empty left input is a valid empty join, not an operator-open failure.
+    left_tuple_ = nullptr;
+    return RC::SUCCESS;
+  }
+  if (OB_FAIL(rc)) {
+    left_->close();
+    right_->close();
+    left_ = right_ = nullptr;
+    return rc;
+  }
+  left_tuple_ = left_->current_tuple();
+  joined_tuple_.set_left(left_tuple_);
   return RC::SUCCESS;
 }
 

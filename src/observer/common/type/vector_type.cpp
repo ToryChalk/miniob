@@ -127,8 +127,8 @@ RC VectorType::distance(const Value &left, const Value &right, VectorDistanceMet
 
   switch (metric) {
     case VectorDistanceMetric::DOT: {
-      // Distance semantics: smaller is closer, hence the negative inner product.
-      result = static_cast<float>(-dot);
+      // MiniOB defines DOT distance as the raw dot product.
+      result = static_cast<float>(dot);
     } break;
     case VectorDistanceMetric::EUCLIDEAN: {
       result = static_cast<float>(std::sqrt(squared_distance));
