@@ -13,7 +13,6 @@ enum class VectorDistanceMetric
   DOT,
 };
 
-/** Binary vector layout: int32 dimension followed by dimension float values. */
 class VectorType : public DataType
 {
 public:

@@ -203,8 +203,6 @@ RC Db::drop_table(const char *table_name)
     table_files.push_back(table_index_file(path_.c_str(), table_name, index_meta->name()));
   }
 
-  // Destruct the engine before unlinking files so all buffer pools and indexes
-  // are closed. This also makes immediate CREATE TABLE reuse safe.
   opened_tables_.erase(iter);
   delete table;
 

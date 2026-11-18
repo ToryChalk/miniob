@@ -59,7 +59,7 @@ void collect_referenced_tables(Expression &expression, unordered_set<const Table
     return RC::SUCCESS;
   });
 }
-}  // namespace
+}
 
 RC LogicalPlanGenerator::create(Stmt *stmt, unique_ptr<LogicalOperator> &logical_operator)
 {
@@ -151,7 +151,6 @@ RC LogicalPlanGenerator::create_plan(SelectStmt *select_stmt, unique_ptr<Logical
       table_positions.emplace(tables[i], i);
     }
 
-    // ON and WHERE conjuncts can both be evaluated as soon as their input tables are available.
     for (auto &predicate : predicates) {
       unordered_set<const Table *> referenced_tables;
       collect_referenced_tables(*predicate, referenced_tables);

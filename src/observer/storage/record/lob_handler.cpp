@@ -43,7 +43,6 @@ RC LobFileHandler::insert_data(int64_t &offset, int64_t length, const char *data
   if (out_size != length) {
     return RC::IOERR_WRITE;
   }
-  // WAL contains the locator, so its immutable payload must be durable first.
   rc = file_.sync();
   if (OB_FAIL(rc)) {
     return rc;

@@ -9,7 +9,6 @@ miniob is licensed under Mulan PSL v2.
 #include "common/type/integer_type.h"
 #include "common/type/vector_type.h"
 
-// This array is indexed by AttrType; keep it in exactly the same order.
 array<unique_ptr<DataType>, static_cast<int>(AttrType::MAXTYPE)> DataType::type_instances_ = {
     make_unique<DataType>(AttrType::UNDEFINED),
     make_unique<CharType>(),

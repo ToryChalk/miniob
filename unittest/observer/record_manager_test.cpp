@@ -84,7 +84,6 @@ TEST(RecordFileHandler, oversized_rows)
     ASSERT_EQ('c', record.data()[0]);
     ASSERT_EQ(changed.substr(1), string(record.data() + 1, record.len() - 1));
 
-    // Recovery reads and writes the physical locator without interpreting it as a row.
     RowRecordPageHandler page;
     ASSERT_EQ(RC::SUCCESS, page.init(*pool, log, rid.page_num, ReadWriteMode::READ_WRITE));
     Record locator;
@@ -97,7 +96,6 @@ TEST(RecordFileHandler, oversized_rows)
     ASSERT_EQ(RC::SUCCESS, records.get_record(rid, record));
     ASSERT_EQ('c', record.data()[0]);
 
-    // Truncation must propagate as an I/O error through the page iterator.
     filesystem::resize_file(lob_path, 1);
     ASSERT_EQ(RC::SUCCESS, page.init(*pool, log, rid.page_num, ReadWriteMode::READ_ONLY, &lob));
     RecordPageIterator iterator;

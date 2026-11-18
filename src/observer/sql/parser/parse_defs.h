@@ -89,14 +89,14 @@ struct ConditionSqlNode
 struct FromSqlNode
 {
   vector<string>           relations;
-  vector<ConditionSqlNode> conditions;  // predicates introduced by explicit JOIN ... ON
+  vector<ConditionSqlNode> conditions;
 };
 
 struct SelectSqlNode
 {
   vector<unique_ptr<Expression>> expressions;  ///< 查询的表达式
   vector<string>                 relations;        ///< 查询的表
-  vector<ConditionSqlNode>       join_conditions;  ///< 显式 INNER JOIN 的 ON 条件
+  vector<ConditionSqlNode> join_conditions;
   vector<ConditionSqlNode>       conditions;       ///< WHERE 条件，使用AND串联起来多个条件
   vector<unique_ptr<Expression>> group_by;     ///< group by clause
 };

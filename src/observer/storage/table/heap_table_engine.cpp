@@ -90,8 +90,6 @@ RC HeapTableEngine::update_record(const Record &old_record, const Record &new_re
     }
   }
 
-  // An unchanged key needs no B+ tree operation. For changed keys, record and
-  // index updates are kept together and rolled back best-effort on failure.
   vector<Index *> deleted_indexes;
   vector<Index *> inserted_indexes;
   auto rollback_indexes = [&]() {
@@ -347,7 +345,6 @@ RC HeapTableEngine::init()
     return rc;
   }
 
-  // Keep the logical row layout unchanged; only oversized heap rows use locators.
   constexpr int max_inline_row_size = (BP_PAGE_DATA_SIZE & ~7) - ((sizeof(PageHeader) + 8) & ~7);
   if (table_meta_->storage_format() == StorageFormat::ROW_FORMAT &&
       table_meta_->record_size() > max_inline_row_size) {

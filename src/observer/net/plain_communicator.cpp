@@ -35,7 +35,6 @@ RC PlainCommunicator::read_event(SessionEvent *&event)
 {
   event = nullptr;
 
-  // Keep small requests cheap while allowing SQL containing large vector literals.
   constexpr size_t max_packet_size = 1024 * 1024;
   vector<char> buf(8192);
   size_t data_len = 0;
@@ -187,7 +186,6 @@ RC PlainCommunicator::write_result_internal(SessionEvent *event, bool &need_disc
   const TupleSchema &schema   = sql_result->tuple_schema();
   const int          cell_num = schema.cell_num();
 
-  // Keep the header pending until the first row can be sent, or EOF confirms an empty result.
   string response;
   for (int i = 0; i < cell_num; i++) {
     if (i != 0) {

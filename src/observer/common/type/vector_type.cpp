@@ -18,12 +18,11 @@ namespace
 {
 float vector_element(const Value &value, int32_t index)
 {
-  // A VECTOR field may follow an odd-sized CHAR field in a packed row.
   float element;
   memcpy(&element, value.data() + VectorType::HEADER_SIZE + index * sizeof(float), sizeof(element));
   return element;
 }
-}  // namespace
+}
 
 RC VectorType::string_to_vector(const string &text, Value &result)
 {
@@ -88,7 +87,6 @@ RC VectorType::vector_to_string(const Value &value, string &result)
 
   const int32_t dimension = value.vector_size();
   result.clear();
-  // Each formatted float is at most 16 bytes, including punctuation allowance.
   result.reserve(static_cast<size_t>(dimension) * 16 + 2);
   char buffer[32];
   result.push_back('[');
@@ -132,7 +130,6 @@ RC VectorType::distance(const Value &left, const Value &right, VectorDistanceMet
 
   switch (metric) {
     case VectorDistanceMetric::DOT: {
-      // MiniOB defines DOT distance as the raw dot product.
       result = static_cast<float>(dot);
     } break;
     case VectorDistanceMetric::EUCLIDEAN: {

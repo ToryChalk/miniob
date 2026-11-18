@@ -19,7 +19,6 @@ int days_in_month(int year, int month)
   return month == 2 ? days[month] + static_cast<int>(is_leap_year(year)) : days[month];
 }
 
-// Howard Hinnant's civil-calendar algorithms. Both conversion and formatting are O(1).
 int32_t days_from_civil(int year, unsigned month, unsigned day)
 {
   year -= month <= 2;
@@ -56,12 +55,10 @@ bool parse_fixed_digits(const string &text, size_t offset, size_t count, int &va
   }
   return true;
 }
-}  // namespace
+}
 
 RC DateType::parse(const string &text, int32_t &days)
 {
-  // The regression suite accepts both YYYY-MM-DD and YYYY-M-D. The year stays four digits,
-  // while month/day may contain one or two digits; output is always zero-padded.
   if (text.size() < 8 || text.size() > 10 || text[4] != '-') {
     return RC::SCHEMA_FIELD_TYPE_MISMATCH;
   }
