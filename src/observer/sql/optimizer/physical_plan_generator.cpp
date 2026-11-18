@@ -139,9 +139,11 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
   for (auto &expr : predicates) {
     if (expr->type() == ExprType::COMPARISON) {
       auto comparison_expr = static_cast<ComparisonExpr *>(expr.get());
-      // Only equality predicates can use an equality index range. Using NOT_EQUAL here
-      // would first restrict the scan to value and then filter out every matching row.
-      if (comparison_expr->comp() != EQUAL_TO) {
+      // Keep the previous UPDATE/DELETE scan behavior, while SELECT uses the
+      // corrected DATE handling: NOT_EQUAL cannot provide an equality index range.
+      const bool is_write_scan = table_get_oper.read_write_mode() == ReadWriteMode::READ_WRITE;
+      if (comparison_expr->comp() != EQUAL_TO &&
+          !(is_write_scan && comparison_expr->comp() == NOT_EQUAL)) {
         continue;
       }
 
