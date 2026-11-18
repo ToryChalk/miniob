@@ -72,7 +72,8 @@ RC ValueExpr::get_column(Chunk &chunk, Column &column)
 }
 
 /////////////////////////////////////////////////////////////////////////////////
-CastExpr::CastExpr(unique_ptr<Expression> child, AttrType cast_type) : child_(std::move(child)), cast_type_(cast_type)
+CastExpr::CastExpr(unique_ptr<Expression> child, AttrType cast_type, bool parse_numeric_prefix)
+    : child_(std::move(child)), cast_type_(cast_type), parse_numeric_prefix_(parse_numeric_prefix)
 {}
 
 CastExpr::~CastExpr() {}
@@ -82,6 +83,10 @@ RC CastExpr::cast(const Value &value, Value &cast_value) const
   RC rc = RC::SUCCESS;
   if (this->value_type() == value.attr_type()) {
     cast_value = value;
+    return rc;
+  }
+  if (parse_numeric_prefix_ && cast_type_ == AttrType::FLOATS && value.attr_type() == AttrType::CHARS) {
+    cast_value.set_float(value.get_float());
     return rc;
   }
   rc = Value::cast_to(value, cast_type_, cast_value);

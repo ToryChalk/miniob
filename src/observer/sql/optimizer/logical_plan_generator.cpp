@@ -291,7 +291,8 @@ RC LogicalPlanGenerator::create_filter_expressions(
                       (right->value_type() == AttrType::INTS || right->value_type() == AttrType::FLOATS)) ||
                      (right->value_type() == AttrType::CHARS &&
                          (left->value_type() == AttrType::INTS || left->value_type() == AttrType::FLOATS)))) {
-        // JOIN evaluates CHAR/numeric ON comparisons by their numeric values.
+        left = make_unique<CastExpr>(std::move(left), AttrType::FLOATS, true);
+        right = make_unique<CastExpr>(std::move(right), AttrType::FLOATS, true);
       } else {
         rc = RC::UNSUPPORTED;
         LOG_WARN("unsupported cast from %s to %s", attr_type_to_string(left->value_type()), attr_type_to_string(right->value_type()));

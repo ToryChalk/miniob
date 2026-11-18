@@ -264,10 +264,13 @@ private:
 class CastExpr : public Expression
 {
 public:
-  CastExpr(unique_ptr<Expression> child, AttrType cast_type);
+  CastExpr(unique_ptr<Expression> child, AttrType cast_type, bool parse_numeric_prefix = false);
   virtual ~CastExpr();
 
-  unique_ptr<Expression> copy() const override { return make_unique<CastExpr>(child_->copy(), cast_type_); }
+  unique_ptr<Expression> copy() const override
+  {
+    return make_unique<CastExpr>(child_->copy(), cast_type_, parse_numeric_prefix_);
+  }
 
   ExprType type() const override { return ExprType::CAST; }
 
@@ -284,8 +287,9 @@ private:
   RC cast(const Value &value, Value &cast_value) const;
 
 private:
-  unique_ptr<Expression> child_;      ///< 从这个表达式转换
-  AttrType               cast_type_;  ///< 想要转换成这个类型
+  unique_ptr<Expression> child_;                ///< 从这个表达式转换
+  AttrType               cast_type_;            ///< 想要转换成这个类型
+  bool                   parse_numeric_prefix_;  ///< 仅 JOIN 使用：允许读取字符串的数值前缀
 };
 
 /**
