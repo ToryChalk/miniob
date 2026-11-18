@@ -143,6 +143,19 @@ RC ComparisonExpr::compare_value(const Value &left, const Value &right, bool &re
 {
   RC rc = RC::SUCCESS;
   result = false;
+
+  const bool char_left = left.attr_type() == AttrType::CHARS;
+  const bool char_right = right.attr_type() == AttrType::CHARS;
+  const bool numeric_left = left.attr_type() == AttrType::INTS || left.attr_type() == AttrType::FLOATS;
+  const bool numeric_right = right.attr_type() == AttrType::INTS || right.attr_type() == AttrType::FLOATS;
+  if ((char_left && numeric_right) || (char_right && numeric_left)) {
+    Value left_number;
+    Value right_number;
+    left_number.set_float(left.get_float());
+    right_number.set_float(right.get_float());
+    return compare_value(left_number, right_number, result);
+  }
+
   if (left.attr_type() == AttrType::VECTORS || right.attr_type() == AttrType::VECTORS) {
     if (left.attr_type() != right.attr_type()) {
       return RC::SCHEMA_FIELD_TYPE_MISMATCH;
