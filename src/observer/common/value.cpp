@@ -13,6 +13,7 @@ See the Mulan PSL v2 for more details. */
 //
 
 #include "common/value.h"
+#include "common/type/vector_type.h"
 
 #include "common/lang/comparator.h"
 #include "common/lang/exception.h"
@@ -39,6 +40,14 @@ Value::Value(const Value &other)
   switch (this->attr_type_) {
     case AttrType::CHARS: {
       set_string_from_other(other);
+    } break;
+
+    case AttrType::VECTORS: {
+      if (other.value_.pointer_value_ != nullptr && length_ > 0) {
+        value_.pointer_value_ = new char[length_];
+        memcpy(value_.pointer_value_, other.value_.pointer_value_, length_);
+        own_data_ = true;
+      }
     } break;
 
     default: {
@@ -71,6 +80,14 @@ Value &Value::operator=(const Value &other)
       set_string_from_other(other);
     } break;
 
+    case AttrType::VECTORS: {
+      if (other.value_.pointer_value_ != nullptr && length_ > 0) {
+        value_.pointer_value_ = new char[length_];
+        memcpy(value_.pointer_value_, other.value_.pointer_value_, length_);
+        own_data_ = true;
+      }
+    } break;
+
     default: {
       this->value_ = other.value_;
     } break;
@@ -97,6 +114,7 @@ void Value::reset()
 {
   switch (attr_type_) {
     case AttrType::CHARS:
+    case AttrType::VECTORS:
       if (own_data_ && value_.pointer_value_ != nullptr) {
         delete[] value_.pointer_value_;
         value_.pointer_value_ = nullptr;
@@ -116,7 +134,28 @@ void Value::set_data(char *data, int length)
     case AttrType::CHARS: {
       set_string(data, length);
     } break;
-    case AttrType::INTS: {
+    case AttrType::VECTORS: {
+      if (data == nullptr || length < static_cast<int>(sizeof(int32_t))) {
+        value_.pointer_value_ = nullptr;
+        length_ = 0;
+        own_data_ = false;
+        break;
+      }
+      int32_t dimension = 0;
+      memcpy(&dimension, data, sizeof(dimension));
+      const int32_t actual_length = VectorType::storage_size(dimension);
+      if (dimension < 0 || actual_length > length) {
+        value_.pointer_value_ = nullptr;
+        length_ = 0;
+        own_data_ = false;
+        break;
+      }
+      value_.pointer_value_ = data;
+      length_ = actual_length;
+      own_data_ = false;
+    } break;
+    case AttrType::INTS:
+    case AttrType::DATES: {
       value_.int_value_ = *(int *)data;
       length_           = length;
     } break;
@@ -149,6 +188,48 @@ void Value::set_float(float val)
   value_.float_value_ = val;
   length_             = sizeof(val);
 }
+void Value::set_date(int32_t days)
+{
+  reset();
+  attr_type_        = AttrType::DATES;
+  value_.int_value_ = days;
+  length_           = sizeof(days);
+}
+
+void Value::set_vector(const float *values, int32_t dimension)
+{
+  reset();
+  if (values == nullptr || dimension <= 0 || dimension > VectorType::MAX_DIMENSION) {
+    return;
+  }
+
+  attr_type_ = AttrType::VECTORS;
+  length_ = VectorType::storage_size(dimension);
+  value_.pointer_value_ = new char[length_];
+  own_data_ = true;
+  memcpy(value_.pointer_value_, &dimension, sizeof(dimension));
+  memcpy(value_.pointer_value_ + sizeof(dimension), values, dimension * sizeof(float));
+}
+
+int32_t Value::vector_size() const
+{
+  if (attr_type_ != AttrType::VECTORS || value_.pointer_value_ == nullptr ||
+      length_ < static_cast<int>(sizeof(int32_t))) {
+    return 0;
+  }
+  int32_t dimension = 0;
+  memcpy(&dimension, value_.pointer_value_, sizeof(dimension));
+  return dimension;
+}
+
+const float *Value::get_vector() const
+{
+  if (vector_size() <= 0) {
+    return nullptr;
+  }
+  return reinterpret_cast<const float *>(value_.pointer_value_ + sizeof(int32_t));
+}
+
 void Value::set_boolean(bool val)
 {
   reset();
@@ -197,6 +278,12 @@ void Value::set_value(const Value &value)
     case AttrType::INTS: {
       set_int(value.get_int());
     } break;
+    case AttrType::DATES: {
+      set_date(value.get_int());
+    } break;
+    case AttrType::VECTORS: {
+      set_vector(value.get_vector(), value.vector_size());
+    } break;
     case AttrType::FLOATS: {
       set_float(value.get_float());
     } break;
@@ -225,7 +312,8 @@ void Value::set_string_from_other(const Value &other)
 char *Value::data() const
 {
   switch (attr_type_) {
-    case AttrType::CHARS: {
+    case AttrType::CHARS:
+    case AttrType::VECTORS: {
       return value_.pointer_value_;
     } break;
     default: {
@@ -258,7 +346,8 @@ int Value::get_int() const
         return 0;
       }
     }
-    case AttrType::INTS: {
+    case AttrType::INTS:
+    case AttrType::DATES: {
       return value_.int_value_;
     }
     case AttrType::FLOATS: {
@@ -286,7 +375,8 @@ float Value::get_float() const
         return 0.0;
       }
     } break;
-    case AttrType::INTS: {
+    case AttrType::INTS:
+    case AttrType::DATES: {
       return float(value_.int_value_);
     } break;
     case AttrType::FLOATS: {
@@ -332,7 +422,8 @@ bool Value::get_boolean() const
         return value_.pointer_value_ != nullptr;
       }
     } break;
-    case AttrType::INTS: {
+    case AttrType::INTS:
+    case AttrType::DATES: {
       return value_.int_value_ != 0;
     } break;
     case AttrType::FLOATS: {

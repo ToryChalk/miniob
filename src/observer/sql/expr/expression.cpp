@@ -141,9 +141,22 @@ ComparisonExpr::~ComparisonExpr() {}
 
 RC ComparisonExpr::compare_value(const Value &left, const Value &right, bool &result) const
 {
-  RC  rc         = RC::SUCCESS;
+  RC rc = RC::SUCCESS;
+  result = false;
+  if (left.attr_type() == AttrType::VECTORS || right.attr_type() == AttrType::VECTORS) {
+    if (left.attr_type() != right.attr_type()) {
+      return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+    }
+    if (comp_ != EQUAL_TO && comp_ != NOT_EQUAL) {
+      return RC::UNSUPPORTED;
+    }
+    const int cmp_result = left.compare(right);
+    result = cmp_result == 0 ? comp_ == EQUAL_TO : comp_ == NOT_EQUAL;
+    return RC::SUCCESS;
+  }
+
   int cmp_result = left.compare(right);
-  result         = false;
+
   switch (comp_) {
     case EQUAL_TO: {
       result = (0 == cmp_result);

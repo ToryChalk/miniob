@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "sql/expr/expression_iterator.h"
 #include "sql/expr/expression.h"
+#include "sql/expr/vector_function_expr.h"
 #include "common/log/log.h"
 
 using namespace std;
@@ -61,6 +62,16 @@ RC ExpressionIterator::iterate_child_expr(Expression &expr, function<RC(unique_p
     case ExprType::AGGREGATION: {
       auto &aggregate_expr = static_cast<AggregateExpr &>(expr);
       rc = callback(aggregate_expr.child());
+    } break;
+
+    case ExprType::FUNCTION: {
+      auto &function_expr = static_cast<VectorFunctionExpr &>(expr);
+      for (auto &child : function_expr.children()) {
+        rc = callback(child);
+        if (OB_FAIL(rc)) {
+          break;
+        }
+      }
     } break;
 
     case ExprType::NONE:

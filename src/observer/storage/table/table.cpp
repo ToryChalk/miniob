@@ -251,16 +251,38 @@ RC Table::make_record(int value_num, const Value *values, Record &record)
   return RC::SUCCESS;
 }
 
+RC Table::update_record(const Record &old_record, const Record &new_record)
+{
+  if (old_record.len() != new_record.len() || old_record.rid() != new_record.rid()) {
+    return RC::INVALID_ARGUMENT;
+  }
+  return engine_->update_record(old_record, new_record);
+}
+
 RC Table::set_value_to_record(char *record_data, const Value &value, const FieldMeta *field)
 {
-  size_t       copy_len = field->len();
-  const size_t data_len = value.length();
-  if (field->type() == AttrType::CHARS) {
-    if (copy_len > data_len) {
-      copy_len = data_len + 1;
-    }
+  const size_t copy_len = static_cast<size_t>(field->len());
+  const size_t data_len = static_cast<size_t>(value.length());
+  if (value.attr_type() != field->type()) {
+    return RC::SCHEMA_FIELD_TYPE_MISMATCH;
   }
-  memcpy(record_data + field->offset(), value.data(), copy_len);
+
+  if (field->type() == AttrType::CHARS) {
+    if (data_len >= copy_len) {
+      return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+    }
+    memset(record_data + field->offset(), 0, field->len());
+    memcpy(record_data + field->offset(), value.data(), data_len + 1);
+    return RC::SUCCESS;
+  }
+
+  if (data_len > copy_len) {
+    return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+  }
+  if (field->type() == AttrType::VECTORS) {
+    memset(record_data + field->offset(), 0, field->len());
+  }
+  memcpy(record_data + field->offset(), value.data(), data_len);
   return RC::SUCCESS;
 }
 

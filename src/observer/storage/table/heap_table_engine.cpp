@@ -79,6 +79,56 @@ RC HeapTableEngine::visit_record(const RID &rid, function<bool(Record &)> visito
   return record_handler_->visit_record(rid, visitor);
 }
 
+RC HeapTableEngine::update_record(const Record &old_record, const Record &new_record)
+{
+  vector<Index *> changed_indexes;
+  for (Index *index : indexes_) {
+    const FieldMeta &field = index->field_meta();
+    if (memcmp(old_record.data() + field.offset(), new_record.data() + field.offset(), field.len()) != 0) {
+      changed_indexes.push_back(index);
+    }
+  }
+
+  // An unchanged key needs no B+ tree operation. For changed keys, record and
+  // index updates are kept together and rolled back best-effort on failure.
+  vector<Index *> deleted_indexes;
+  vector<Index *> inserted_indexes;
+  auto rollback_indexes = [&]() {
+    for (Index *index : inserted_indexes) {
+      index->delete_entry(new_record.data(), &new_record.rid());
+    }
+    for (Index *index : deleted_indexes) {
+      index->insert_entry(old_record.data(), &old_record.rid());
+    }
+  };
+
+  const RID &rid = old_record.rid();
+  for (Index *index : changed_indexes) {
+    RC rc = index->delete_entry(old_record.data(), &rid);
+    if (OB_FAIL(rc)) {
+      rollback_indexes();
+      return rc;
+    }
+    deleted_indexes.push_back(index);
+  }
+
+  for (Index *index : changed_indexes) {
+    RC rc = index->insert_entry(new_record.data(), &rid);
+    if (OB_FAIL(rc)) {
+      rollback_indexes();
+      return rc;
+    }
+    inserted_indexes.push_back(index);
+  }
+
+  RC rc = record_handler_->update_record(rid, new_record.data());
+  if (OB_FAIL(rc)) {
+    rollback_indexes();
+    return rc;
+  }
+  return RC::SUCCESS;
+}
+
 RC HeapTableEngine::get_record(const RID &rid, Record &record)
 {
   RC rc = record_handler_->get_record(rid, record);

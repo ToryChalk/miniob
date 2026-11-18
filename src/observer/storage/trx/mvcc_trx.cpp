@@ -172,6 +172,22 @@ RC MvccTrx::delete_record(Table *table, Record &record)
   return RC::SUCCESS;
 }
 
+RC MvccTrx::update_record(Table *table, Record &old_record, Record &new_record)
+{
+  // MVCC treats an update as deleting the old version and inserting a new one.
+  // The two operations are logged independently, so rollback and recovery retain
+  // the same semantics as ordinary deletes and inserts.
+  RC rc = delete_record(table, old_record);
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
+  rc = insert_record(table, new_record);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("failed to insert new version after deleting old record. rc=%s", strrc(rc));
+  }
+  return rc;
+}
+
 RC MvccTrx::visit_record(Table *table, Record &record, ReadWriteMode mode)
 {
   Field begin_field;

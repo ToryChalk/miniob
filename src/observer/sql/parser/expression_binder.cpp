@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include "common/lang/string.h"
 #include "common/lang/ranges.h"
 #include "sql/parser/expression_binder.h"
+#include "sql/expr/vector_function_expr.h"
 #include "sql/expr/expression_iterator.h"
 
 using namespace common;
@@ -84,6 +85,10 @@ RC ExpressionBinder::bind_expression(unique_ptr<Expression> &expr, vector<unique
 
     case ExprType::ARITHMETIC: {
       return bind_arithmetic_expression(expr, bound_expressions);
+    } break;
+
+    case ExprType::FUNCTION: {
+      return bind_function_expression(expr, bound_expressions);
     } break;
 
     case ExprType::AGGREGATION: {
@@ -397,6 +402,33 @@ RC check_aggregate_expression(AggregateExpr &expression)
   RC rc = ExpressionIterator::iterate_child_expr(expression, check_aggregate_expr);
 
   return rc;
+}
+
+RC ExpressionBinder::bind_function_expression(
+    unique_ptr<Expression> &expr, vector<unique_ptr<Expression>> &bound_expressions)
+{
+  auto *function_expr = static_cast<VectorFunctionExpr *>(expr.get());
+  for (unique_ptr<Expression> &child : function_expr->children()) {
+    vector<unique_ptr<Expression>> child_bound_expressions;
+    RC rc = bind_expression(child, child_bound_expressions);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+    if (child_bound_expressions.size() != 1) {
+      return RC::INVALID_ARGUMENT;
+    }
+    if (child_bound_expressions[0].get() != child.get()) {
+      child.reset(child_bound_expressions[0].release());
+    }
+  }
+
+  RC rc = function_expr->validate_types();
+  if (OB_FAIL(rc)) {
+    LOG_WARN("invalid vector function argument types. function=%s", function_expr->name());
+    return rc;
+  }
+  bound_expressions.emplace_back(std::move(expr));
+  return RC::SUCCESS;
 }
 
 RC ExpressionBinder::bind_aggregate_expression(

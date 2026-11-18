@@ -87,6 +87,8 @@ public:
 
   RC insert_chunk(const Chunk &chunk);
   RC delete_record(const Record &record);
+  RC update_record(const Record &old_record, const Record &new_record);
+  RC set_value_to_record(char *record_data, const Value &value, const FieldMeta *field);
 
   RC insert_record_with_trx(Record &record, Trx *trx);
   RC delete_record_with_trx(const Record &record, Trx *trx);
@@ -120,9 +122,6 @@ public:
   LobFileHandler *lob_handler() const { return lob_handler_; }
 
   RC sync();
-
-private:
-  RC set_value_to_record(char *record_data, const Value &value, const FieldMeta *field);
 
 private:
   // RC init_record_handler(const char *base_dir);

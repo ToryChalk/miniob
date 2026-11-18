@@ -11,6 +11,8 @@ See the Mulan PSL v2 for more details. */
 #include "common/lang/comparator.h"
 #include "common/log/log.h"
 #include "common/type/char_type.h"
+#include "common/type/date_type.h"
+#include "common/type/vector_type.h"
 #include "common/value.h"
 
 int CharType::compare(const Value &left, const Value &right) const
@@ -29,6 +31,17 @@ RC CharType::set_value_from_str(Value &val, const string &data) const
 RC CharType::cast_to(const Value &val, AttrType type, Value &result) const
 {
   switch (type) {
+    case AttrType::DATES: {
+      int32_t days = 0;
+      RC rc = DateType::parse(val.get_string(), days);
+      if (OB_SUCC(rc)) {
+        result.set_date(days);
+      }
+      return rc;
+    }
+    case AttrType::VECTORS: {
+      return VectorType::string_to_vector(val.get_string(), result);
+    }
     default: return RC::UNIMPLEMENTED;
   }
   return RC::SUCCESS;
@@ -38,6 +51,9 @@ int CharType::cast_cost(AttrType type)
 {
   if (type == AttrType::CHARS) {
     return 0;
+  }
+  if (type == AttrType::DATES || type == AttrType::VECTORS) {
+    return 1;
   }
   return INT32_MAX;
 }

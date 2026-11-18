@@ -36,13 +36,17 @@ See the Mulan PSL v2 for more details. */
 #include "sql/operator/project_physical_operator.h"
 #include "sql/operator/project_vec_physical_operator.h"
 #include "sql/operator/table_get_logical_operator.h"
+#include "sql/operator/update_logical_operator.h"
 #include "sql/operator/table_scan_physical_operator.h"
+#include "sql/operator/update_physical_operator.h"
 #include "sql/operator/group_by_logical_operator.h"
 #include "sql/operator/group_by_physical_operator.h"
 #include "sql/operator/hash_group_by_physical_operator.h"
 #include "sql/operator/scalar_group_by_physical_operator.h"
 #include "sql/operator/table_scan_vec_physical_operator.h"
 #include "sql/optimizer/physical_plan_generator.h"
+
+#include <unordered_set>
 
 using namespace std;
 
@@ -73,6 +77,10 @@ RC PhysicalPlanGenerator::create(LogicalOperator &logical_operator, unique_ptr<P
 
     case LogicalOperatorType::DELETE: {
       return create_plan(static_cast<DeleteLogicalOperator &>(logical_operator), oper, session);
+    } break;
+
+    case LogicalOperatorType::UPDATE: {
+      return create_plan(static_cast<UpdateLogicalOperator &>(logical_operator), oper, session);
     } break;
 
     case LogicalOperatorType::EXPLAIN: {
@@ -276,6 +284,25 @@ RC PhysicalPlanGenerator::create_plan(DeleteLogicalOperator &delete_oper, unique
   return rc;
 }
 
+RC PhysicalPlanGenerator::create_plan(
+    UpdateLogicalOperator &update_oper, unique_ptr<PhysicalOperator> &oper, Session *session)
+{
+  unique_ptr<PhysicalOperator> child_physical_oper;
+  if (!update_oper.children().empty()) {
+    RC rc = create(*update_oper.children().front(), child_physical_oper, session);
+    if (OB_FAIL(rc)) {
+      LOG_WARN("failed to create update child physical operator. rc=%s", strrc(rc));
+      return rc;
+    }
+  }
+
+  oper = make_unique<UpdatePhysicalOperator>(update_oper.table(), update_oper.field(), update_oper.value());
+  if (child_physical_oper) {
+    oper->add_child(std::move(child_physical_oper));
+  }
+  return RC::SUCCESS;
+}
+
 RC PhysicalPlanGenerator::create_plan(ExplainLogicalOperator &explain_oper, unique_ptr<PhysicalOperator> &oper, Session* session)
 {
   vector<unique_ptr<LogicalOperator>> &child_opers = explain_oper.children();
@@ -298,38 +325,90 @@ RC PhysicalPlanGenerator::create_plan(ExplainLogicalOperator &explain_oper, uniq
   return rc;
 }
 
+namespace
+{
+void collect_join_table_names(LogicalOperator &oper, unordered_set<string> &table_names)
+{
+  if (oper.type() == LogicalOperatorType::TABLE_GET) {
+    auto &table_get = static_cast<TableGetLogicalOperator &>(oper);
+    table_names.insert(table_get.table()->name());
+  }
+  for (auto &child : oper.children()) {
+    collect_join_table_names(*child, table_names);
+  }
+}
+}  // namespace
+
 RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr<PhysicalOperator> &oper, Session* session)
 {
-  RC rc = RC::SUCCESS;
-
   vector<unique_ptr<LogicalOperator>> &child_opers = join_oper.children();
   if (child_opers.size() != 2) {
     LOG_WARN("join operator should have 2 children, but have %d", child_opers.size());
     return RC::INTERNAL;
   }
-  if (session->hash_join_on() && can_use_hash_join(join_oper)) {
-    // your code here
-  } else {
-    unique_ptr<PhysicalOperator> join_physical_oper(new NestedLoopJoinPhysicalOperator());
-    for (auto &child_oper : child_opers) {
-      unique_ptr<PhysicalOperator> child_physical_oper;
-      rc = create(*child_oper, child_physical_oper, session);
-      if (rc != RC::SUCCESS) {
-        LOG_WARN("failed to create physical child oper. rc=%s", strrc(rc));
-        return rc;
-      }
 
-      join_physical_oper->add_child(std::move(child_physical_oper));
+  unordered_set<string> left_tables;
+  unordered_set<string> right_tables;
+  collect_join_table_names(*child_opers[0], left_tables);
+  collect_join_table_names(*child_opers[1], right_tables);
+
+  vector<pair<unique_ptr<Expression>, unique_ptr<Expression>>> join_keys;
+  for (const auto &predicate : join_oper.get_join_predicates()) {
+    if (predicate->type() != ExprType::COMPARISON) {
+      continue;
+    }
+    auto *comparison = static_cast<ComparisonExpr *>(predicate.get());
+    const Expression *left = comparison->left().get();
+    const Expression *right = comparison->right().get();
+    if (comparison->comp() != CompOp::EQUAL_TO || left->type() != ExprType::FIELD ||
+        right->type() != ExprType::FIELD) {
+      continue;
     }
 
-    oper = std::move(join_physical_oper);
+    const auto *left_field = static_cast<const FieldExpr *>(left);
+    const auto *right_field = static_cast<const FieldExpr *>(right);
+    if (left_tables.count(left_field->table_name()) != 0 && right_tables.count(right_field->table_name()) != 0) {
+      join_keys.emplace_back(left->copy(), right->copy());
+    } else if (right_tables.count(left_field->table_name()) != 0 &&
+               left_tables.count(right_field->table_name()) != 0) {
+      join_keys.emplace_back(right->copy(), left->copy());
+    }
   }
-  return rc;
+
+  auto predicates = std::move(join_oper.get_join_predicates());
+  unique_ptr<PhysicalOperator> join_physical_oper;
+  if (session->hash_join_on() && !join_keys.empty()) {
+    join_physical_oper = make_unique<HashJoinPhysicalOperator>(std::move(join_keys), std::move(predicates));
+  } else {
+    join_physical_oper = make_unique<NestedLoopJoinPhysicalOperator>(std::move(predicates));
+  }
+
+  for (auto &child_oper : child_opers) {
+    unique_ptr<PhysicalOperator> child_physical_oper;
+    RC rc = create(*child_oper, child_physical_oper, session);
+    if (OB_FAIL(rc)) {
+      LOG_WARN("failed to create physical child oper. rc=%s", strrc(rc));
+      return rc;
+    }
+    join_physical_oper->add_child(std::move(child_physical_oper));
+  }
+
+  oper = std::move(join_physical_oper);
+  return RC::SUCCESS;
 }
 
 bool PhysicalPlanGenerator::can_use_hash_join(JoinLogicalOperator &join_oper)
 {
-  // your code here
+  for (const auto &predicate : join_oper.get_join_predicates()) {
+    if (predicate->type() != ExprType::COMPARISON) {
+      continue;
+    }
+    auto *comparison = static_cast<ComparisonExpr *>(predicate.get());
+    if (comparison->comp() == CompOp::EQUAL_TO && comparison->left()->type() == ExprType::FIELD &&
+        comparison->right()->type() == ExprType::FIELD) {
+      return true;
+    }
+  }
   return false;
 }
 

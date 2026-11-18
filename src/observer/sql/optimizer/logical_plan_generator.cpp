@@ -13,6 +13,9 @@ See the Mulan PSL v2 for more details. */
 //
 
 #include "sql/optimizer/logical_plan_generator.h"
+#include "sql/expr/expression_iterator.h"
+
+#include <unordered_set>
 
 #include "common/log/log.h"
 
@@ -25,6 +28,7 @@ See the Mulan PSL v2 for more details. */
 #include "sql/operator/predicate_logical_operator.h"
 #include "sql/operator/project_logical_operator.h"
 #include "sql/operator/table_get_logical_operator.h"
+#include "sql/operator/update_logical_operator.h"
 #include "sql/operator/group_by_logical_operator.h"
 
 #include "sql/stmt/calc_stmt.h"
@@ -33,9 +37,8 @@ See the Mulan PSL v2 for more details. */
 #include "sql/stmt/filter_stmt.h"
 #include "sql/stmt/insert_stmt.h"
 #include "sql/stmt/select_stmt.h"
+#include "sql/stmt/update_stmt.h"
 #include "sql/stmt/stmt.h"
-
-#include "sql/expr/expression_iterator.h"
 
 using namespace std;
 using namespace common;
@@ -68,6 +71,12 @@ RC LogicalPlanGenerator::create(Stmt *stmt, unique_ptr<LogicalOperator> &logical
       rc = create_plan(delete_stmt, logical_operator);
     } break;
 
+    case StmtType::UPDATE: {
+      UpdateStmt *update_stmt = static_cast<UpdateStmt *>(stmt);
+
+      rc = create_plan(update_stmt, logical_operator);
+    } break;
+
     case StmtType::EXPLAIN: {
       ExplainStmt *explain_stmt = static_cast<ExplainStmt *>(stmt);
 
@@ -88,6 +97,11 @@ RC LogicalPlanGenerator::create_plan(CalcStmt *calc_stmt, unique_ptr<LogicalOper
 
 RC LogicalPlanGenerator::create_plan(SelectStmt *select_stmt, unique_ptr<LogicalOperator> &logical_operator)
 {
+  if (select_stmt->tables().empty()) {
+    logical_operator = make_unique<CalcLogicalOperator>(std::move(select_stmt->query_expressions()));
+    return RC::SUCCESS;
+  }
+
   unique_ptr<LogicalOperator> *last_oper = nullptr;
 
   unique_ptr<LogicalOperator> table_oper(nullptr);
@@ -100,18 +114,70 @@ RC LogicalPlanGenerator::create_plan(SelectStmt *select_stmt, unique_ptr<Logical
     return rc;
   }
 
+  unique_ptr<LogicalOperator> join_filter_oper;
+  rc = create_plan(select_stmt->join_filter_stmt(), join_filter_oper);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("failed to create join predicate logical plan. rc=%s", strrc(rc));
+    return rc;
+  }
+
+  vector<unique_ptr<Expression>> pending_join_predicates;
+  if (join_filter_oper) {
+    for (auto &expression : join_filter_oper->expressions()) {
+      if (expression->type() == ExprType::CONJUNCTION) {
+        auto *conjunction = static_cast<ConjunctionExpr *>(expression.get());
+        for (auto &child : conjunction->children()) {
+          pending_join_predicates.emplace_back(std::move(child));
+        }
+      } else {
+        pending_join_predicates.emplace_back(std::move(expression));
+      }
+    }
+  }
+
   const vector<Table *> &tables = select_stmt->tables();
+  unordered_set<string> joined_tables;
   for (Table *table : tables) {
+    joined_tables.insert(table->name());
 
     unique_ptr<LogicalOperator> table_get_oper(new TableGetLogicalOperator(table, ReadWriteMode::READ_ONLY));
     if (table_oper == nullptr) {
       table_oper = std::move(table_get_oper);
-    } else {
-      JoinLogicalOperator *join_oper = new JoinLogicalOperator;
-      join_oper->add_child(std::move(table_oper));
-      join_oper->add_child(std::move(table_get_oper));
-      table_oper = unique_ptr<LogicalOperator>(join_oper);
+      continue;
     }
+
+    auto join_oper = make_unique<JoinLogicalOperator>();
+    vector<unique_ptr<Expression>> remaining_predicates;
+    for (auto &predicate : pending_join_predicates) {
+      bool all_tables_available = true;
+      auto check_field_table = [&](unique_ptr<Expression> &expression) -> RC {
+        if (expression->type() == ExprType::FIELD) {
+          const auto *field = static_cast<const FieldExpr *>(expression.get());
+          if (joined_tables.count(field->table_name()) == 0) {
+            all_tables_available = false;
+          }
+        }
+        return RC::SUCCESS;
+      };
+      ExpressionIterator::iterate_child_expr(*predicate, check_field_table);
+      if (all_tables_available) {
+        join_oper->add_join_predicate(std::move(predicate));
+      } else {
+        remaining_predicates.emplace_back(std::move(predicate));
+      }
+    }
+    pending_join_predicates = std::move(remaining_predicates);
+
+    join_oper->add_child(std::move(table_oper));
+    join_oper->add_child(std::move(table_get_oper));
+    table_oper = std::move(join_oper);
+  }
+
+  // Defensive fallback for a predicate that could not be assigned to a join.
+  for (auto &predicate : pending_join_predicates) {
+    auto residual_oper = make_unique<PredicateLogicalOperator>(std::move(predicate));
+    residual_oper->add_child(std::move(table_oper));
+    table_oper = std::move(residual_oper);
   }
 
 
@@ -261,6 +327,30 @@ RC LogicalPlanGenerator::create_plan(DeleteStmt *delete_stmt, unique_ptr<Logical
 
   logical_operator = std::move(delete_oper);
   return rc;
+}
+
+RC LogicalPlanGenerator::create_plan(UpdateStmt *update_stmt, unique_ptr<LogicalOperator> &logical_operator)
+{
+  Table *table = update_stmt->table();
+  unique_ptr<LogicalOperator> table_get_oper(new TableGetLogicalOperator(table, ReadWriteMode::READ_WRITE));
+  unique_ptr<LogicalOperator> predicate_oper;
+
+  RC rc = create_plan(update_stmt->filter_stmt(), predicate_oper);
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
+
+  unique_ptr<LogicalOperator> update_oper(
+      new UpdateLogicalOperator(table, update_stmt->field(), update_stmt->value()));
+  if (predicate_oper) {
+    predicate_oper->add_child(std::move(table_get_oper));
+    update_oper->add_child(std::move(predicate_oper));
+  } else {
+    update_oper->add_child(std::move(table_get_oper));
+  }
+
+  logical_operator = std::move(update_oper);
+  return RC::SUCCESS;
 }
 
 RC LogicalPlanGenerator::create_plan(ExplainStmt *explain_stmt, unique_ptr<LogicalOperator> &logical_operator)

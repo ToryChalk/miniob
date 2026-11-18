@@ -176,6 +176,55 @@ RC Db::create_table(const char *table_name, span<const AttrInfoSqlNode> attribut
   return RC::SUCCESS;
 }
 
+RC Db::drop_table(const char *table_name)
+{
+  if (table_name == nullptr) {
+    return RC::INVALID_ARGUMENT;
+  }
+
+  auto iter = opened_tables_.find(table_name);
+  if (iter == opened_tables_.end()) {
+    return RC::SCHEMA_TABLE_NOT_EXIST;
+  }
+
+  Table *table = iter->second;
+  RC rc = table->sync();
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
+
+  vector<string> table_files;
+  table_files.push_back(table_meta_file(path_.c_str(), table_name));
+  table_files.push_back(table_data_file(path_.c_str(), table_name));
+  table_files.push_back(table_lob_file(path_.c_str(), table_name));
+  const TableMeta &table_meta = table->table_meta();
+  for (int i = 0; i < table_meta.index_num(); ++i) {
+    const IndexMeta *index_meta = table_meta.index(i);
+    table_files.push_back(table_index_file(path_.c_str(), table_name, index_meta->name()));
+  }
+
+  // Destruct the engine before unlinking files so all buffer pools and indexes
+  // are closed. This also makes immediate CREATE TABLE reuse safe.
+  opened_tables_.erase(iter);
+  delete table;
+
+  RC first_error = RC::SUCCESS;
+  for (const string &file : table_files) {
+    error_code ec;
+    filesystem::remove(file, ec);
+    if (ec && OB_SUCC(first_error)) {
+      LOG_WARN("failed to remove table file. file=%s, error=%s", file.c_str(), ec.message().c_str());
+      first_error = RC::IOERR_WRITE;
+    }
+  }
+
+  RC sync_rc = sync();
+  if (OB_SUCC(first_error)) {
+    first_error = sync_rc;
+  }
+  return first_error;
+}
+
 Table *Db::find_table(const char *table_name) const
 {
   unordered_map<string, Table *>::const_iterator iter = opened_tables_.find(table_name);

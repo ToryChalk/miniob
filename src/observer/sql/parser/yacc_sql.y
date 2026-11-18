@@ -11,6 +11,8 @@
 #include "sql/parser/yacc_sql.hpp"
 #include "sql/parser/lex_sql.h"
 #include "sql/expr/expression.h"
+#include "sql/expr/vector_function_expr.h"
+#include "common/type/vector_type.h"
 
 using namespace std;
 
@@ -89,6 +91,16 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
         STRING_T
         FLOAT_T
         VECTOR_T
+        DATE_T
+        INNER
+        JOIN
+        AS
+        STRING_TO_VECTOR
+        VECTOR_TO_STRING
+        DISTANCE
+        COSINE_DISTANCE
+        L2_DISTANCE
+        DOT_DISTANCE
         HELP
         EXIT
         DOT //QUOTE
@@ -133,6 +145,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
   vector<ConditionSqlNode> *                 condition_list;
   vector<RelAttrSqlNode> *                   rel_attr_list;
   vector<string> *                           relation_list;
+  FromSqlNode *                              from_clause;
   vector<string> *                           key_list;
   char *                                     cstring;
   int                                        number;
@@ -148,7 +161,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %destructor { delete $$; } <value_list>
 %destructor { delete $$; } <condition_list>
 // %destructor { delete $$; } <rel_attr_list>
-%destructor { delete $$; } <relation_list>
+%destructor { delete $$; } <from_clause>
 %destructor { delete $$; } <key_list>
 
 %token <number> NUMBER
@@ -162,7 +175,6 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %type <condition>           condition
 %type <value>               value
 %type <number>              number
-%type <cstring>             relation
 %type <comp>                comp_op
 %type <rel_attr>            rel_attr
 %type <attr_infos>          attr_def_list
@@ -173,10 +185,13 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %type <cstring>             storage_format
 %type <key_list>            primary_key
 %type <key_list>            attr_list
-%type <relation_list>       rel_list
+%type <from_clause>         from_clause
 %type <expression>          expression
 %type <expression>          aggregate_expression
+%type <expression>          select_expression
+%type <expression>          vector_function
 %type <expression_list>     expression_list
+%type <expression_list>     select_expression_list
 %type <expression_list>     group_by
 %type <cstring>             fields_terminated_by
 %type <cstring>             enclosed_by
@@ -363,14 +378,18 @@ attr_def:
       $$ = new AttrInfoSqlNode;
       $$->type = (AttrType)$2;
       $$->name = $1;
-      $$->length = $4;
+      if ($$->type == AttrType::VECTORS) {
+        $$->length = ($4 > 0 && $4 <= VectorType::MAX_DIMENSION) ? VectorType::storage_size($4) : 0;
+      } else {
+        $$->length = $4;
+      }
     }
     | ID type
     {
       $$ = new AttrInfoSqlNode;
       $$->type = (AttrType)$2;
       $$->name = $1;
-      $$->length = 4;
+      $$->length = $$->type == AttrType::VECTORS ? VectorType::storage_size(VectorType::DEFAULT_DIMENSION) : 4;
     }
     ;
 number:
@@ -381,6 +400,7 @@ type:
     | STRING_T { $$ = static_cast<int>(AttrType::CHARS); }
     | FLOAT_T  { $$ = static_cast<int>(AttrType::FLOATS); }
     | VECTOR_T { $$ = static_cast<int>(AttrType::VECTORS); }
+    | DATE_T   { $$ = static_cast<int>(AttrType::DATES); }
     ;
 primary_key:
     /* empty */
@@ -446,6 +466,17 @@ value:
       $$ = new Value(tmp);
       free(tmp);
     }
+    | STRING_TO_VECTOR LBRACE SSS RBRACE {
+      char *tmp = common::substr($3, 1, strlen($3) - 2);
+      $$ = new Value;
+      RC rc = VectorType::string_to_vector(tmp, *$$);
+      free(tmp);
+      if (OB_FAIL(rc)) {
+        delete $$;
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid vector literal");
+        YYERROR;
+      }
+    }
     ;
 storage_format:
     /* empty */
@@ -476,6 +507,7 @@ update_stmt:      /*  update 语句的语法解析树*/
       $$->update.relation_name = $2;
       $$->update.attribute_name = $4;
       $$->update.value = *$6;
+      delete $6;
       if ($7 != nullptr) {
         $$->update.conditions.swap(*$7);
         delete $7;
@@ -483,7 +515,7 @@ update_stmt:      /*  update 语句的语法解析树*/
     }
     ;
 select_stmt:        /*  select 语句的语法解析树*/
-    SELECT expression_list FROM rel_list where group_by
+    SELECT select_expression_list FROM from_clause where group_by
     {
       $$ = new ParsedSqlNode(SCF_SELECT);
       if ($2 != nullptr) {
@@ -492,12 +524,16 @@ select_stmt:        /*  select 语句的语法解析树*/
       }
 
       if ($4 != nullptr) {
-        $$->selection.relations.swap(*$4);
+        $$->selection.relations.swap($4->relations);
+        $$->selection.join_conditions.swap($4->conditions);
         delete $4;
       }
 
       if ($5 != nullptr) {
-        $$->selection.conditions.swap(*$5);
+        auto &conditions = $$->selection.conditions;
+        for (auto &condition : *$5) {
+          conditions.emplace_back(std::move(condition));
+        }
         delete $5;
       }
 
@@ -506,13 +542,44 @@ select_stmt:        /*  select 语句的语法解析树*/
         delete $6;
       }
     }
+    | SELECT select_expression_list
+    {
+      // Function-only queries, such as SELECT DISTANCE(...), have no table input.
+      $$ = new ParsedSqlNode(SCF_CALC);
+      $$->calc.expressions.swap(*$2);
+      delete $2;
+    }
     ;
 calc_stmt:
-    CALC expression_list
+    CALC select_expression_list
     {
       $$ = new ParsedSqlNode(SCF_CALC);
       $$->calc.expressions.swap(*$2);
       delete $2;
+    }
+    ;
+
+select_expression_list:
+    select_expression
+    {
+      $$ = new vector<unique_ptr<Expression>>;
+      $$->emplace_back($1);
+    }
+    | select_expression COMMA select_expression_list
+    {
+      $$ = $3;
+      $$->emplace($$->begin(), $1);
+    }
+    ;
+select_expression:
+    expression
+    {
+      $$ = $1;
+    }
+    | expression AS ID
+    {
+      $$ = $1;
+      $$->set_name($3);
     }
     ;
 
@@ -569,6 +636,71 @@ expression:
     | aggregate_expression {
       $$ = $1;
     }
+    | vector_function {
+      $$ = $1;
+    }
+    ;
+
+vector_function:
+    STRING_TO_VECTOR LBRACE expression RBRACE {
+      vector<unique_ptr<Expression>> args;
+      args.emplace_back($3);
+      $$ = VectorFunctionExpr::create("STRING_TO_VECTOR", std::move(args));
+      if ($$ == nullptr) {
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid STRING_TO_VECTOR arguments");
+        YYERROR;
+      }
+    }
+    | VECTOR_TO_STRING LBRACE expression RBRACE {
+      vector<unique_ptr<Expression>> args;
+      args.emplace_back($3);
+      $$ = VectorFunctionExpr::create("VECTOR_TO_STRING", std::move(args));
+      if ($$ == nullptr) {
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid VECTOR_TO_STRING arguments");
+        YYERROR;
+      }
+    }
+    | DISTANCE LBRACE expression COMMA expression COMMA expression RBRACE {
+      vector<unique_ptr<Expression>> args;
+      args.emplace_back($3);
+      args.emplace_back($5);
+      args.emplace_back($7);
+      $$ = VectorFunctionExpr::create("DISTANCE", std::move(args));
+      if ($$ == nullptr) {
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid DISTANCE arguments");
+        YYERROR;
+      }
+    }
+    | COSINE_DISTANCE LBRACE expression COMMA expression RBRACE {
+      vector<unique_ptr<Expression>> args;
+      args.emplace_back($3);
+      args.emplace_back($5);
+      $$ = VectorFunctionExpr::create("COSINE_DISTANCE", std::move(args));
+      if ($$ == nullptr) {
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid COSINE_DISTANCE arguments");
+        YYERROR;
+      }
+    }
+    | L2_DISTANCE LBRACE expression COMMA expression RBRACE {
+      vector<unique_ptr<Expression>> args;
+      args.emplace_back($3);
+      args.emplace_back($5);
+      $$ = VectorFunctionExpr::create("L2_DISTANCE", std::move(args));
+      if ($$ == nullptr) {
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid L2_DISTANCE arguments");
+        YYERROR;
+      }
+    }
+    | DOT_DISTANCE LBRACE expression COMMA expression RBRACE {
+      vector<unique_ptr<Expression>> args;
+      args.emplace_back($3);
+      args.emplace_back($5);
+      $$ = VectorFunctionExpr::create("DOT_DISTANCE", std::move(args));
+      if ($$ == nullptr) {
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid DOT_DISTANCE arguments");
+        YYERROR;
+      }
+    }
     ;
 
 aggregate_expression:
@@ -589,24 +721,22 @@ rel_attr:
     }
     ;
 
-relation:
+from_clause:
     ID {
+      $$ = new FromSqlNode;
+      $$->relations.emplace_back($1);
+    }
+    | from_clause COMMA ID {
       $$ = $1;
+      $$->relations.emplace_back($3);
     }
-    ;
-rel_list:
-    relation {
-      $$ = new vector<string>();
-      $$->push_back($1);
-    }
-    | relation COMMA rel_list {
-      if ($3 != nullptr) {
-        $$ = $3;
-      } else {
-        $$ = new vector<string>;
+    | from_clause INNER JOIN ID ON condition_list {
+      $$ = $1;
+      $$->relations.emplace_back($4);
+      for (auto &condition : *$6) {
+        $$->conditions.emplace_back(std::move(condition));
       }
-
-      $$->insert($$->begin(), $1);
+      delete $6;
     }
     ;
 
@@ -620,11 +750,7 @@ where:
     }
     ;
 condition_list:
-    /* empty */
-    {
-      $$ = nullptr;
-    }
-    | condition {
+    condition {
       $$ = new vector<ConditionSqlNode>;
       $$->emplace_back(*$1);
       delete $1;
