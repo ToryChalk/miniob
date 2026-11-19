@@ -102,6 +102,8 @@ RC SelectStmt::create(Db *db, SelectSqlNode &select_sql, Stmt *&stmt)
     return rc;
   }
 
+  // Bind explicit JOIN predicates independently so they can be pushed to the
+  // earliest join that has both input tables available.
   FilterStmt *join_filter_stmt = nullptr;
   rc = FilterStmt::create(db, default_table, &table_map, select_sql.join_conditions.data(),
       static_cast<int>(select_sql.join_conditions.size()), join_filter_stmt);

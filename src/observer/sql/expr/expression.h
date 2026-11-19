@@ -47,7 +47,7 @@ enum class ExprType
   CONJUNCTION,  ///< 多个表达式使用同一种关系(AND或OR)来联结
   ARITHMETIC,   ///< 算术运算
   AGGREGATION,  ///< 聚合运算
-  FUNCTION,
+  FUNCTION,     ///< 标量函数
 };
 
 /**
@@ -289,7 +289,7 @@ private:
 private:
   unique_ptr<Expression> child_;                ///< 从这个表达式转换
   AttrType               cast_type_;            ///< 想要转换成这个类型
-  bool parse_numeric_prefix_;
+  bool                   parse_numeric_prefix_;  ///< 仅 JOIN 使用：允许读取字符串的数值前缀
 };
 
 /**

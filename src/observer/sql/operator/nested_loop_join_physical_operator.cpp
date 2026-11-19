@@ -42,7 +42,7 @@ RC evaluate_join_predicate(Expression &predicate, const Tuple &tuple, bool &resu
   }
   return rc;
 }
-}
+}  // namespace
 
 NestedLoopJoinPhysicalOperator::NestedLoopJoinPhysicalOperator(vector<unique_ptr<Expression>> &&predicates)
     : predicates_(std::move(predicates))
@@ -76,6 +76,7 @@ RC NestedLoopJoinPhysicalOperator::open(Trx *trx)
 
   rc = left_->next();
   if (rc == RC::RECORD_EOF) {
+    // An empty left input is a valid empty join, not an operator-open failure.
     left_tuple_ = nullptr;
     return RC::SUCCESS;
   }

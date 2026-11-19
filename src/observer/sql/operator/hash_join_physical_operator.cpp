@@ -50,7 +50,7 @@ RC evaluate_join_predicate(Expression &predicate, const Tuple &tuple, bool &resu
   }
   return rc;
 }
-}
+}  // namespace
 
 HashJoinPhysicalOperator::HashJoinPhysicalOperator(
     vector<pair<unique_ptr<Expression>, unique_ptr<Expression>>> &&join_keys,
@@ -69,6 +69,7 @@ RC HashJoinPhysicalOperator::make_key(const Tuple &tuple, bool right_side, strin
       return rc;
     }
 
+    // Normalize numeric keys so INTEGER 1 and FLOAT 1.0 probe the same bucket.
     if (value.attr_type() == AttrType::INTS || value.attr_type() == AttrType::FLOATS ||
         value.attr_type() == AttrType::BOOLEANS) {
       key.push_back('N');

@@ -36,6 +36,7 @@ public:
   {
     emitted_ = false;
     tuple_ = ValueListTuple{};
+    // Evaluate the single result row before the communicator sends result metadata.
     ExpressionTuple<unique_ptr<Expression>> expressions(expressions_);
     return ValueListTuple::make(expressions, tuple_);
   }

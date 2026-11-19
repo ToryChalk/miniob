@@ -544,6 +544,7 @@ select_stmt:        /*  select 语句的语法解析树*/
     }
     | SELECT select_expression_list
     {
+      // Function-only queries, such as SELECT DISTANCE(...), have no table input.
       $$ = new ParsedSqlNode(SCF_CALC);
       $$->calc.expressions.swap(*$2);
       delete $2;

@@ -139,6 +139,8 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
   for (auto &expr : predicates) {
     if (expr->type() == ExprType::COMPARISON) {
       auto comparison_expr = static_cast<ComparisonExpr *>(expr.get());
+      // Only equality predicates can use an equality index range. NOT_EQUAL
+      // must remain as a residual predicate over a table scan.
       if (comparison_expr->comp() != EQUAL_TO) {
         continue;
       }
@@ -328,6 +330,7 @@ namespace
 {
 bool supports_hash_equality(AttrType type)
 {
+  // FLOAT and VECTOR use an epsilon-based comparison, which cannot use an exact hash key.
   return type == AttrType::INTS || type == AttrType::DATES || type == AttrType::CHARS;
 }
 
@@ -341,7 +344,7 @@ void collect_join_table_names(LogicalOperator &oper, unordered_set<string> &tabl
     collect_join_table_names(*child, table_names);
   }
 }
-}
+}  // namespace
 
 RC PhysicalPlanGenerator::create_plan(JoinLogicalOperator &join_oper, unique_ptr<PhysicalOperator> &oper, Session* session)
 {

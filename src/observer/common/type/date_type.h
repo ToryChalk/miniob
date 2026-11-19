@@ -6,6 +6,7 @@ miniob is licensed under Mulan PSL v2.
 
 #include "common/type/data_type.h"
 
+/** DATE is stored as days since 1970-01-01, so its range does not depend on time_t. */
 class DateType : public DataType
 {
 public:

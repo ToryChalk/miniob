@@ -23,6 +23,8 @@ RC UpdatePhysicalOperator::open(Trx *trx)
     return rc;
   }
 
+  // Do not update an index while it may still be used by the child scanner.
+  // Keeping RIDs costs O(k) rather than O(k * record_size) for k matched rows.
   while (OB_SUCC(rc = child->next())) {
     Tuple *tuple = child->current_tuple();
     RowTuple *row_tuple = dynamic_cast<RowTuple *>(tuple);
